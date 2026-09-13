@@ -114,6 +114,13 @@ class PhantomBehaviorListenerTest extends PluginTestBase {
         Phantom phantom = spawnPhantom();
         PlayerMock attacker = server.addPlayer();
 
+        // MockBukkit doesn't pre-register every vanilla attribute on a fresh
+        // entity mock - ATTACK_DAMAGE has to be explicitly registered before
+        // getAttribute() will return anything but null. Real Paper always
+        // has this attribute present on a Phantom, so this is purely a mock
+        // setup step, not something PhantomAggressionTuner needs to handle.
+        ((PhantomMock) phantom).registerAttribute(Attribute.ATTACK_DAMAGE);
+
         double vanillaDefault = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getDefaultValue();
         double expectedMultiplier = plugin.getSettings().getProvokedDamageMultiplier();
 
