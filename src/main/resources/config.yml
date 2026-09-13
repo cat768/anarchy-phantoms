@@ -32,6 +32,20 @@ phantoms:
   # Set to -1 to make provocation permanent for that phantom's lifetime.
   provoked-duration-ticks: 6000
 
+  # Multiplier applied to a provoked phantom's base attack damage (vanilla
+  # base is 2 on Easy, 4 on Normal, 6 on Hard). 1.0 = vanilla damage.
+  # This is what actually makes a provoked phantom dangerous rather than a
+  # single-hit nuisance; provoked-duration-ticks alone only controls how
+  # long it stays hostile, not how hard it hits.
+  provoked-damage-multiplier: 3.0
+
+  # If true, provoked phantoms periodically re-target their attacker and get
+  # a velocity nudge toward them (roughly every 3/4 second), instead of
+  # relying entirely on vanilla's own swoop-then-circle-for-several-seconds
+  # attack pattern. This is what stops a provoked phantom from hitting once
+  # and then drifting off for a long stretch before trying again.
+  relentless-reengagement: true
+
   # Active End spawning. Vanilla has NO natural phantom spawn cycle in The
   # End at all (phantoms are Overworld-only, gated by 3 in-game sleepless
   # days). Without this section, PhantomSpawnListener's End/surface rules

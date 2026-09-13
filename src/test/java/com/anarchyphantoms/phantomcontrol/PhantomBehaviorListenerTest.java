@@ -2,12 +2,14 @@ package com.anarchyphantoms.phantomcontrol;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.attribute.Attribute;
 import org.bukkit.entity.Phantom;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.entity.PhantomMock;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,5 +101,26 @@ class PhantomBehaviorListenerTest extends PluginTestBase {
 
         assertTrue(bystanderTarget.isCancelled(),
                 "Attacking one phantom must not provoke a different, untouched phantom nearby");
+    }
+
+    @Test
+    void provokedPhantomGetsItsAttackDamageMultiplied() {
+        // Regression coverage for the "hits once and stops" complaint this
+        // was built to fix: passive-until-attacked alone only ever gated
+        // *whether* a phantom could target a player, never how hard it hit
+        // once it did - so a provoked phantom used to deal plain vanilla
+        // damage. PhantomAggressionTuner.onProvoked() is what's supposed to
+        // fix that; this asserts it's actually wired in and doing its job.
+        Phantom phantom = spawnPhantom();
+        PlayerMock attacker = server.addPlayer();
+
+        double vanillaDefault = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getDefaultValue();
+        double expectedMultiplier = plugin.getSettings().getProvokedDamageMultiplier();
+
+        ((PhantomMock) phantom).simulateDamage(2.0, attacker);
+
+        double boostedValue = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getBaseValue();
+        assertEquals(vanillaDefault * expectedMultiplier, boostedValue, 0.001,
+                "A provoked phantom's attack damage must be multiplied by provoked-damage-multiplier");
     }
 }

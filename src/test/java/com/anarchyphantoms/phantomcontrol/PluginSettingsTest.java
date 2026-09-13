@@ -25,6 +25,8 @@ class PluginSettingsTest extends PluginTestBase {
         assertTrue(settings.isSilenceScreechUntilAttacked());
         assertTrue(settings.isEndSpawningEnabled());
         assertEquals(6000L, settings.getProvokedDurationTicks());
+        assertEquals(3.0, settings.getProvokedDamageMultiplier());
+        assertTrue(settings.isRelentlessReengagement());
         assertTrue(settings.getAllowedSurfaceBlocks().contains(Material.END_STONE));
         assertTrue(settings.getAllowedSurfaceBlocks().contains(Material.CHORUS_PLANT));
         assertTrue(settings.getAllowedSurfaceBlocks().contains(Material.CHORUS_FLOWER));
@@ -109,5 +111,32 @@ class PluginSettingsTest extends PluginTestBase {
         plugin.getSettings().reload();
 
         assertEquals(0, plugin.getSettings().getMaxPhantomsPerPlayer());
+    }
+
+    @Test
+    void provokedDamageMultiplierIsClampedToAPositiveFloor() {
+        // Zero or negative would mean provoked phantoms deal no damage (or
+        // heal on hit for negative), which is never a sane reading of a
+        // misconfigured/typo'd value - see PluginSettings#reload.
+        plugin.getConfig().set("phantoms.provoked-damage-multiplier", -5.0);
+        plugin.getSettings().reload();
+
+        assertEquals(0.1, plugin.getSettings().getProvokedDamageMultiplier());
+    }
+
+    @Test
+    void provokedDamageMultiplierAboveTheFloorIsRespectedAsIs() {
+        plugin.getConfig().set("phantoms.provoked-damage-multiplier", 5.5);
+        plugin.getSettings().reload();
+
+        assertEquals(5.5, plugin.getSettings().getProvokedDamageMultiplier());
+    }
+
+    @Test
+    void relentlessReengagementCanBeDisabled() {
+        plugin.getConfig().set("phantoms.relentless-reengagement", false);
+        plugin.getSettings().reload();
+
+        assertEquals(false, plugin.getSettings().isRelentlessReengagement());
     }
 }

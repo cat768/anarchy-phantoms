@@ -9,6 +9,7 @@ A lightweight Paper/Folia plugin that brings Phantoms to anarchy-style End serve
 - **Valid surface required** — Phantoms only spawn above a real, known end stone, chorus plant, or chorus flower surface (configurable materials and search depth), never over open void.
 - **Per-player spawn limits** — Spawn chance, check radius, and a max-phantoms-per-player cap are all configurable, so spawning scales instead of flooding a player.
 - **Passive until attacked** — Phantoms won't target or swoop at players on their own. A phantom only becomes hostile toward players after a player deals damage to it.
+- **Actually dangerous once provoked** — A provoked phantom's attack damage is multiplied (configurable, default 3x vanilla) and it periodically re-targets and closes in on its attacker instead of vanilla's usual single-swoop-then-idle-for-several-seconds pattern.
 - **Silent until provoked** — Ambient screech/flap/swoop sounds are suppressed for phantoms that haven't been attacked yet. Once provoked, sounds play normally.
 - **Per-entity, not per-server** — Provocation is tracked on the individual phantom (via its persistent data), so one aggravated phantom doesn't flip every phantom on the map.
 - **Deliberate spawns are untouched** — Spawns from spawn eggs, commands, or other plugins are left alone; only natural/environmental spawns are governed, so admins keep full control when they want it.
@@ -55,7 +56,7 @@ The built jar will be in `target/anarchy-phantoms-<version>.jar`.
 mvn test
 ```
 
-A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (34 tests across 6 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
+A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (38 tests across 6 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
 
 - **Spawn gating** (`PhantomSpawnListenerTest`) — overworld spawns vetoed, End spawns allowed only above a valid surface, void/no-surface spawns vetoed, spawn eggs/commands left ungoverned, non-phantom entities ignored.
 - **Passive-until-attacked behavior** (`PhantomBehaviorListenerTest`) — unprovoked phantoms can't target players, provoked ones can, non-player damage doesn't provoke, provocation is per-entity.
@@ -101,6 +102,20 @@ phantoms:
   # attacked, and after which it reverts to passive/silent if left alone.
   # Set to -1 to make provocation permanent for that phantom's lifetime.
   provoked-duration-ticks: 6000
+
+  # Multiplier applied to a provoked phantom's base attack damage (vanilla
+  # base is 2 on Easy, 4 on Normal, 6 on Hard). 1.0 = vanilla damage. This is
+  # what makes a provoked phantom actually dangerous instead of a one-hit
+  # nuisance - provoked-duration-ticks only controls how long it stays
+  # hostile, not how hard it hits.
+  provoked-damage-multiplier: 3.0
+
+  # If true, provoked phantoms periodically re-target their attacker and get
+  # a velocity nudge toward them (~every 0.75s) instead of relying entirely
+  # on vanilla's own swoop-then-circle-for-several-seconds attack pattern.
+  # This is what stops a provoked phantom from hitting once and then
+  # drifting off for a long stretch before trying again.
+  relentless-reengagement: true
 
   # Active End spawning. Vanilla has NO natural phantom spawn cycle in The
   # End at all, so without this section nothing ever attempts to spawn a

@@ -22,6 +22,8 @@ public final class PluginSettings {
     private boolean passiveUntilAttacked;
     private boolean silenceScreechUntilAttacked;
     private long provokedDurationTicks;
+    private double provokedDamageMultiplier;
+    private boolean relentlessReengagement;
     private boolean endSpawningEnabled;
     private double endSpawnChance;
     private double spawnCheckRadius;
@@ -64,6 +66,11 @@ public final class PluginSettings {
         this.passiveUntilAttacked = config.getBoolean("phantoms.passive-until-attacked", true);
         this.silenceScreechUntilAttacked = config.getBoolean("phantoms.silence-screech-until-attacked", true);
         this.provokedDurationTicks = config.getLong("phantoms.provoked-duration-ticks", 6000);
+        // Clamped to a sane floor: 0 or negative would make provoked phantoms
+        // deal no damage (or heal on hit, for negative), which is never
+        // what a misconfigured value actually means here.
+        this.provokedDamageMultiplier = Math.max(0.1, config.getDouble("phantoms.provoked-damage-multiplier", 3.0));
+        this.relentlessReengagement = config.getBoolean("phantoms.relentless-reengagement", true);
         this.endSpawningEnabled = config.getBoolean("phantoms.end-spawning.enabled", true);
         this.endSpawnChance = clamp01(config.getDouble("phantoms.end-spawning.spawn-chance", 0.15));
         this.spawnCheckRadius = Math.max(1.0, config.getDouble("phantoms.end-spawning.spawn-check-radius", 32.0));
@@ -115,6 +122,14 @@ public final class PluginSettings {
 
     public long getProvokedDurationTicks() {
         return provokedDurationTicks;
+    }
+
+    public double getProvokedDamageMultiplier() {
+        return provokedDamageMultiplier;
+    }
+
+    public boolean isRelentlessReengagement() {
+        return relentlessReengagement;
     }
 
     public boolean isEndSpawningEnabled() {

@@ -32,12 +32,14 @@ public final class PhantomBehaviorListener implements Listener {
     private final PhantomProvocationTracker tracker;
     private final PhantomDebugNotifier debugNotifier;
     private final PhantomStatsTracker statsTracker;
+    private final PhantomAggressionTuner aggressionTuner;
 
     public PhantomBehaviorListener(AnarchyPhantomsPlugin plugin, PhantomProvocationTracker tracker) {
         this.plugin = plugin;
         this.tracker = tracker;
         this.debugNotifier = plugin.getDebugNotifier();
         this.statsTracker = plugin.getStatsTracker();
+        this.aggressionTuner = new PhantomAggressionTuner(plugin, tracker);
     }
 
     /**
@@ -175,6 +177,12 @@ public final class PhantomBehaviorListener implements Listener {
             if (plugin.getSettings().getProvokedDurationTicks() >= 0) {
                 startExpiryRecheckTask(phantom);
             }
+            // Make the provocation actually mean something: boost this
+            // phantom's attack damage and (if enabled) start its
+            // relentless-reengagement pulse, instead of leaving it to
+            // vanilla's single-swoop-then-long-idle attack pattern (see
+            // PhantomAggressionTuner javadoc).
+            aggressionTuner.onProvoked(phantom, attacker);
         }
     }
 
