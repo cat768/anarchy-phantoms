@@ -242,10 +242,10 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
     @TableProvider(tableColor = Color.LIGHT_BLUE)
     public Table recentActivity(UUID playerUUID) {
         Table.Factory table = Table.builder()
-                .columnOne("Time", new Icon(Family.SOLID, "clock"))
-                .columnTwo("Event", new Icon(Family.SOLID, "wind"))
-                .columnThree("Location", new Icon(Family.SOLID, "location-dot"))
-                .columnFour("Detail", new Icon(Family.SOLID, "circle-info"));
+                .columnOne("Time", Icon.called("clock").of(Family.SOLID).build())
+                .columnTwo("Event", Icon.called("wind").of(Family.SOLID).build())
+                .columnThree("Location", Icon.called("location-dot").of(Family.SOLID).build())
+                .columnFour("Detail", Icon.called("circle-info").of(Family.SOLID).build());
 
         if (repository == null) {
             return table.build();
@@ -347,10 +347,10 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
     @TableProvider(tableColor = Color.LIGHT_BLUE)
     public Table serverRecentActivity() {
         Table.Factory table = Table.builder()
-                .columnOne("Time", new Icon(Family.SOLID, "clock"))
-                .columnTwo("Player", new Icon(Family.SOLID, "user"))
-                .columnThree("Event", new Icon(Family.SOLID, "wind"))
-                .columnFour("Location", new Icon(Family.SOLID, "location-dot"));
+                .columnOne("Time", Icon.called("clock").of(Family.SOLID).build())
+                .columnTwo("Player", Icon.called("user").of(Family.SOLID).build())
+                .columnThree("Event", Icon.called("wind").of(Family.SOLID).build())
+                .columnFour("Location", Icon.called("location-dot").of(Family.SOLID).build());
         // Git commit is reported via the separate serverRecentActivityBuild()
         // table below rather than a 5th column here - see that method's
         // javadoc for why.
@@ -394,7 +394,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
     @TableProvider(tableColor = Color.LIGHT_BLUE)
     public Table serverRecentActivityBuild() {
         Table.Factory table = Table.builder()
-                .columnOne("Git Commit", new Icon(Family.SOLID, "code-commit"));
+                .columnOne("Git Commit", Icon.called("code-commit").of(Family.SOLID).build());
 
         if (repository == null) {
             return table.build();
