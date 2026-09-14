@@ -39,8 +39,12 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         this.provocationTracker = new PhantomProvocationTracker(this);
         this.debugNotifier = new PhantomDebugNotifier(this);
         this.spawnCauseTag = new PhantomSpawnCauseTag(this);
-        this.statsTracker = new PhantomStatsTracker();
+        // buildInfo must exist before statsTracker: every event the tracker
+        // dispatches is stamped with the current build's git commit hash
+        // (see PhantomEvent/PhantomStatsTracker), so the tracker needs a
+        // reference to it at construction time.
         this.buildInfo = new BuildInfo(this);
+        this.statsTracker = new PhantomStatsTracker(buildInfo);
         this.gitHistory = new GitHistory(this);
         this.pluginUpdater = new PluginUpdater(this);
 

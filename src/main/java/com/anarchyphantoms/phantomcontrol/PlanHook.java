@@ -52,6 +52,16 @@ final class PlanHook {
     private final AnarchyPhantomsPlugin plugin;
     private final PhantomStatsTracker statsTracker;
 
+    /**
+     * Set once by {@link #setUpPersistence()} during the initial
+     * {@link #hookIntoPlan()} call, and reused by
+     * {@link #listenForPlanReloads()} so a later Plan reload re-registers
+     * the DataExtension with the SAME repository instance (and therefore
+     * the same already-created table/indexes) rather than attempting to
+     * create a second one. Null if persistence was never available.
+     */
+    private PlanStatsRepository repository;
+
     PlanHook(AnarchyPhantomsPlugin plugin, PhantomStatsTracker statsTracker) {
         this.plugin = plugin;
         this.statsTracker = statsTracker;
@@ -73,9 +83,13 @@ final class PlanHook {
             return;
         }
 
-        registerDataExtension();
+        // Persistence is set up BEFORE the DataExtension is registered (the
+        // reverse of this class's original ordering) so the extension's
+        // @TableProvider methods have a repository to query from the very
+        // first registration, not just from a later Plan reload.
+        this.repository = setUpPersistence();
+        registerDataExtension(repository);
         listenForPlanReloads();
-        setUpPersistence();
     }
 
     /**
@@ -89,12 +103,23 @@ final class PlanHook {
      * shape rather than assuming Query API exists just because
      * capabilityAvailable() (which only checks DATA_EXTENSION_VALUES)
      * returned true above.
+     *
+     * The created repository is also handed to the DataExtension (via
+     * {@link #registerDataExtension(PlanStatsRepository)} below) so its
+     * @TableProvider methods can query recent-event timelines directly -
+     * this is why setUpPersistence() now runs BEFORE the first
+     * registerDataExtension() call rather than after (contrast the old
+     * ordering in hookIntoPlan(), which registered the extension first).
+     * When persistence isn't available at all, the extension is registered
+     * with a null repository and its table providers simply report "no
+     * data" - see AnarchyPhantomsDataExtension's handling of a null
+     * repository.
      */
-    private void setUpPersistence() {
+    private PlanStatsRepository setUpPersistence() {
         if (!queryApiAvailable()) {
             plugin.getLogger().info("Plan's Query API is not available (older Plan build?) - "
                     + "AnarchyPhantoms stats will not persist across restarts, but the Plan panel integration above still works.");
-            return;
+            return null;
         }
 
         try {
@@ -102,6 +127,7 @@ final class PlanHook {
             hydrateFromRepository(repository);
             statsTracker.setPersistenceSink(repository);
             plugin.getLogger().info("AnarchyPhantoms phantom stats will now persist in Plan's database across restarts.");
+            return repository;
         } catch (NoClassDefFoundError planIsNotInstalled) {
             // Same defensive shadow as registerDataExtension() - guards
             // against Plan's classes disappearing mid-reload between the
@@ -119,6 +145,7 @@ final class PlanHook {
                             + "stats will remain in-memory-only for this session.",
                     persistenceSetupFailed);
         }
+        return null;
     }
 
     private boolean queryApiAvailable() {
@@ -157,9 +184,9 @@ final class PlanHook {
         }
     }
 
-    private void registerDataExtension() {
+    private void registerDataExtension(PlanStatsRepository repository) {
         try {
-            ExtensionService.getInstance().register(new AnarchyPhantomsDataExtension(statsTracker));
+            ExtensionService.getInstance().register(new AnarchyPhantomsDataExtension(statsTracker, repository));
             plugin.getLogger().info("Registered AnarchyPhantoms stats with Plan Player Analytics.");
         } catch (NoClassDefFoundError planIsNotInstalled) {
             // Shouldn't normally happen given the capability check above,
@@ -199,7 +226,7 @@ final class PlanHook {
         try {
             CapabilityService.getInstance().registerEnableListener(isPlanEnabled -> {
                 if (isPlanEnabled) {
-                    registerDataExtension();
+                    registerDataExtension(repository);
                 }
             });
         } catch (NoClassDefFoundError | IllegalStateException ignored) {

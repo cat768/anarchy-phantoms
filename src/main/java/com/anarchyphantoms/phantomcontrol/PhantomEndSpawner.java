@@ -2,6 +2,7 @@ package com.anarchyphantoms.phantomcontrol;
 
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.EntityType;
@@ -208,16 +209,17 @@ public final class PhantomEndSpawner implements Listener {
         }
 
         debugNotifier.debug(player, "roll passed (" + roll + " <= " + settings.getEndSpawnChance() + "), nearby=" + nearby + ", attempting to pick location");
-        Location spawnLocation = pickSpawnLocation(player, settings);
-        if (spawnLocation == null) {
+        SpawnCandidate candidate = pickSpawnLocation(player, settings);
+        if (candidate == null) {
             debugNotifier.debug(player, "pickSpawnLocation returned null (no allowed surface block found in the sampled column)");
-            // Persisted (counter + always-on log line) independently of
-            // debug mode - see PhantomStatsTracker#recordLocationPickMiss
+            // Persisted (event-log row + always-on log line) independently
+            // of debug mode - see PhantomStatsTracker#recordLocationPickMiss
             // for why this gets its own tracking rather than folding into
             // recordEndSpawnerVetoed().
             statsTracker.recordLocationPickMiss(player);
             return;
         }
+        Location spawnLocation = candidate.location();
         debugNotifier.debug(player, "valid location found at " + spawnLocation.getBlockX() + "," + spawnLocation.getBlockY() + "," + spawnLocation.getBlockZ() + ", spawning phantom");
 
         // World#spawn(..., SpawnReason) fires CreatureSpawnEvent with the
@@ -241,22 +243,23 @@ public final class PhantomEndSpawner implements Listener {
         // reliably return null from every World#spawn overload - the only
         // safe way to detect a vetoed spawn is to check whether the entity
         // Bukkit handed back is still valid/un-removed immediately after.
+        String causeLabel = "End-spawner near player " + player.getName();
         Phantom phantom = world.spawn(spawnLocation, Phantom.class,
                 CreatureSpawnEvent.SpawnReason.NATURAL,
-                p -> spawnCauseTag.tag(p, "End-spawner near player " + player.getName()));
+                p -> spawnCauseTag.tag(p, causeLabel));
 
         if (phantom == null || phantom.isDead() || !phantom.isValid()) {
             // PhantomSpawnListener vetoed it (e.g. surface check failed due
             // to a race between our pickSpawnLocation and the world since),
             // or something else removed it immediately. Nothing further to do.
             debugNotifier.debug(player, "world.spawn() call was vetoed (likely by PhantomSpawnListener or another plugin)");
-            statsTracker.recordEndSpawnerVetoed();
+            statsTracker.recordEndSpawnerVetoed(spawnLocation, causeLabel, roll);
             return;
         }
         // Successful-spawn debug reporting already happened inside
         // PhantomSpawnListener.onCreatureSpawn (same call stack, via the
         // spawn-cause tag set above) - nothing further to report here.
-        statsTracker.recordEndSpawnerSuccess(player);
+        statsTracker.recordEndSpawnerSuccess(player, spawnLocation, candidate.surfaceMaterial().name(), causeLabel, roll);
     }
 
     /**
@@ -272,6 +275,17 @@ public final class PhantomEndSpawner implements Listener {
      * reasonable without changing the spawn chance/rate semantics at all.
      */
     private static final int LOCATION_SAMPLE_ATTEMPTS = 12;
+
+    /**
+     * The result of a successful {@link #pickSpawnLocation} call: where to
+     * spawn, plus which allowed surface material was found below that
+     * column - carried alongside the location purely so the caller can
+     * report it to {@link PhantomStatsTracker} without re-deriving it (see
+     * {@link #findAllowedSurfaceY}, which already determines this once per
+     * candidate column).
+     */
+    private record SpawnCandidate(Location location, Material surfaceMaterial) {
+    }
 
     /**
      * Picks a location above an actual, known allowed surface near the
@@ -294,8 +308,12 @@ public final class PhantomEndSpawner implements Listener {
      * known-good point. Because most columns within horizontalSpread can be
      * void (e.g. a 1-wide bridge), we sample up to LOCATION_SAMPLE_ATTEMPTS
      * independent columns before giving up for this call.
+     *
+     * Returns a {@link SpawnCandidate} (location + the surface material
+     * found beneath it) rather than a bare Location, so callers can report
+     * the surface material to PhantomStatsTracker without a second lookup.
      */
-    private Location pickSpawnLocation(Player player, PluginSettings settings) {
+    private SpawnCandidate pickSpawnLocation(Player player, PluginSettings settings) {
         Location base = player.getLocation();
         World world = base.getWorld();
         if (world == null) {
@@ -312,18 +330,22 @@ public final class PhantomEndSpawner implements Listener {
             int x = base.getBlockX() + dx;
             int z = base.getBlockZ() + dz;
 
-            Integer groundY = findAllowedSurfaceY(world, x, z, settings);
-            if (groundY == null) {
+            SurfaceHit surfaceHit = findAllowedSurfaceY(world, x, z, settings);
+            if (surfaceHit == null) {
                 continue; // this column was void/disallowed - try another
             }
 
             int dy = rnd.nextInt(minHeightAbove, MAX_HEIGHT_ABOVE_GROUND + 1);
-            int spawnY = Math.min(groundY + dy, world.getMaxHeight() - 1);
+            int spawnY = Math.min(surfaceHit.y() + dy, world.getMaxHeight() - 1);
 
-            return new Location(world, x + 0.5, spawnY, z + 0.5);
+            return new SpawnCandidate(new Location(world, x + 0.5, spawnY, z + 0.5), surfaceHit.material());
         }
 
         return null; // no allowed surface found in any sampled column
+    }
+
+    /** The Y of an allowed surface block found in a column, plus which material it was. */
+    private record SurfaceHit(int y, Material material) {
     }
 
     /**
@@ -339,18 +361,19 @@ public final class PhantomEndSpawner implements Listener {
      * the main island is end stone, and on outer islands is end stone or a
      * chorus plant.
      */
-    private Integer findAllowedSurfaceY(World world, int x, int z, PluginSettings settings) {
+    private SurfaceHit findAllowedSurfaceY(World world, int x, int z, PluginSettings settings) {
         int highestY = world.getHighestBlockYAt(x, z);
         if (highestY <= world.getMinHeight()) {
             return null; // nothing but void in this column
         }
 
         Block block = world.getBlockAt(x, highestY, z);
-        if (!settings.getAllowedSurfaceBlocks().contains(block.getType())) {
+        Material material = block.getType();
+        if (!settings.getAllowedSurfaceBlocks().contains(material)) {
             return null;
         }
 
-        return highestY;
+        return new SurfaceHit(highestY, material);
     }
 
     private int countNearbyPhantoms(Player player, double radius) {

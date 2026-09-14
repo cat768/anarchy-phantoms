@@ -70,6 +70,15 @@ class PhantomEndSpawnerTest extends PluginTestBase {
         assertTrue(phantomCount >= 1,
                 "With spawn-chance forced to 1.0, at least one phantom should have spawned near the player in The End "
                         + "after a full check interval - got " + phantomCount);
+
+        // A real spawn through the actual event pipeline (not a direct unit
+        // call - see PhantomStatsTrackerTest for that) must also be visible
+        // through PhantomStatsTracker, proving PhantomEndSpawner is actually
+        // wired to record it and not just producing the entity itself.
+        long recordedSpawns = plugin.getStatsTracker().getPhantomsSpawnedNear(player.getUniqueId());
+        assertTrue(recordedSpawns >= 1,
+                "PhantomStatsTracker must record at least one spawn attributed to the player once a phantom has actually spawned - got "
+                        + recordedSpawns);
     }
 
     @Test
@@ -84,6 +93,8 @@ class PhantomEndSpawnerTest extends PluginTestBase {
 
         long phantomCount = endWorld.getEntitiesByClass(org.bukkit.entity.Phantom.class).size();
         assertEquals(0, phantomCount, "With spawn-chance forced to 0.0, no phantom should ever spawn");
+        assertEquals(0L, plugin.getStatsTracker().getPhantomsSpawnedNear(player.getUniqueId()),
+                "PhantomStatsTracker must not record any spawn when none actually happened");
     }
 
     @Test

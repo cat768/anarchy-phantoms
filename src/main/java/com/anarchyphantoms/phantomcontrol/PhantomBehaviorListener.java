@@ -96,6 +96,7 @@ public final class PhantomBehaviorListener implements Listener {
                     // onPhantomDamaged provocation, which starts a new task.
                     tracker.clearProvoked(phantom);
                     debugNotifier.becamePassive(phantom.getLocation(), "provocation window expired");
+                    statsTracker.recordProvocationExpired(phantom.getLocation(), "provocation window expired");
                     task.cancel();
                 },
                 null, // retired callback: phantom already gone, nothing to clean up
@@ -171,7 +172,7 @@ public final class PhantomBehaviorListener implements Listener {
             // the actual bug this line fixes.
             phantom.setTarget(attacker);
             debugNotifier.becameAggressive(phantom.getLocation(), "attacked by player " + attacker.getName());
-            statsTracker.recordProvocation(attacker);
+            statsTracker.recordProvocation(attacker, phantom.getLocation(), "attacked by player " + attacker.getName());
             // (Re-)arm the expiry recheck now that this phantom has a fresh
             // provocation window to eventually fall out of.
             if (plugin.getSettings().getProvokedDurationTicks() >= 0) {

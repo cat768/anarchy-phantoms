@@ -1,5 +1,7 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
 
 import java.util.UUID;
@@ -17,6 +19,20 @@ import java.util.logging.Logger;
  * their perspective, fed from the same call sites that already produce
  * debug output.
  *
+ * As of the event-log rewrite (see {@link PlanStatsRepository}), this class
+ * has two responsibilities that used to be tangled together:
+ *  - Building a full {@link PhantomEvent} (location, surface, cause,
+ *    roll value, git commit) from each record* call and handing it to the
+ *    optional {@link StatsPersistenceSink} - this is now the ONLY place
+ *    events get built, so every call site (PhantomEndSpawner,
+ *    PhantomBehaviorListener, PhantomSpawnListener) just supplies raw
+ *    context instead of duplicating event-construction logic.
+ *  - Maintaining cheap, always-available in-memory counters (LongAdder/
+ *    AtomicLong) for the plugin's own hot paths and as a fallback when Plan
+ *    isn't installed at all - querying the event log for every single stat
+ *    read would be needless DB load for numbers this class can maintain
+ *    as running totals essentially for free.
+ *
  * In-memory by default, with optional persistence bolted on:
  *  - PhantomProvocationTracker already persists per-entity state via PDC,
  *    which is the state that actually needs to survive a restart (governs
@@ -25,11 +41,11 @@ import java.util.logging.Logger;
  *    treated as acceptable.
  *  - However, if Plan Player Analytics is installed, {@link PlanHook} wires
  *    a {@link StatsPersistenceSink} into {@link #setPersistenceSink} that
- *    mirrors every counter update into a table inside Plan's own database
- *    (see PlanStatsRepository) - reusing Plan's already-configured DB
- *    connection rather than adding a separate storage dependency to this
- *    plugin. When Plan isn't installed, no sink is set and behavior is
- *    unchanged from before: purely in-memory, "since last restart" numbers.
+ *    mirrors every event into a table inside Plan's own database (see
+ *    PlanStatsRepository) - reusing Plan's already-configured DB connection
+ *    rather than adding a separate storage dependency to this plugin. When
+ *    Plan isn't installed, no sink is set and behavior is unchanged from
+ *    before: purely in-memory, "since last restart" numbers.
  *  - {@link PlanHook} also hydrates this tracker from that table on enable
  *    (see {@link #restoreServerTotals} / {@link #restorePlayerCounters}) so
  *    both this plugin's own view and Plan's page agree immediately after a
@@ -39,11 +55,13 @@ import java.util.logging.Logger;
  * a ConcurrentHashMap, since call sites span multiple per-player/per-entity
  * EntityScheduler threads under Folia (see PhantomEndSpawner, PhantomBehaviorListener)
  * as well as Plan's own async extension-method calls. No method here does
- * any Bukkit API access (no entity/world reads), so none of it needs to run
- * on any particular region thread - it's plain counter bookkeeping. The
- * optional persistence sink is called synchronously from these same
- * call sites, so any sink implementation MUST be non-blocking (fire-and-forget
- * its actual I/O) - see PlanStatsRepository, which delegates to Plan's
+ * any Bukkit API access beyond reading fields off an already-obtained
+ * Location/Player (no world mutation, no entity lookups), so none of it
+ * needs to run on any particular region thread - it's plain counter
+ * bookkeeping plus building an immutable event record. The optional
+ * persistence sink is called synchronously from these same call sites, so
+ * any sink implementation MUST be non-blocking (fire-and-forget its actual
+ * I/O) - see PlanStatsRepository, which delegates to Plan's
  * QueryService#execute (async) and never waits on the result here.
  */
 public final class PhantomStatsTracker {
@@ -75,6 +93,16 @@ public final class PhantomStatsTracker {
     private final LongAdder totalLocationPickAttempts = new LongAdder();
 
     /**
+     * Source of the git commit hash/dirty flag stamped onto every
+     * {@link PhantomEvent} this tracker builds - see PhantomEvent's javadoc
+     * for why every row (not just once per session) carries this. Supplied
+     * at construction rather than looked up per-event since it never
+     * changes during a plugin's lifetime (a new BuildInfo only exists after
+     * a fresh plugin load, which also recreates this tracker).
+     */
+    private final BuildInfo buildInfo;
+
+    /**
      * Optional persistence hook, wired up by {@link PlanHook#hookIntoPlan()}
      * only when Plan is actually installed and enabled; null otherwise
      * (the default), in which case this class behaves exactly as it always
@@ -87,6 +115,10 @@ public final class PhantomStatsTracker {
      * multi-field atomicity is needed here.
      */
     private volatile StatsPersistenceSink persistenceSink;
+
+    public PhantomStatsTracker(BuildInfo buildInfo) {
+        this.buildInfo = buildInfo;
+    }
 
     /**
      * Wires (or clears, if {@code sink} is null) the optional persistence
@@ -144,8 +176,20 @@ public final class PhantomStatsTracker {
      * Called by PhantomEndSpawner right after a successful active-spawn
      * (the phantom passed PhantomSpawnListener's veto check and is alive in
      * the world), attributing it to the player whose presence triggered it.
+     *
+     * @param nearPlayer the player whose presence triggered this spawn.
+     * @param location   where the phantom actually spawned.
+     * @param surfaceMaterial human-readable surface material found below
+     *                        the spawn point (e.g. "END_STONE"), or null if
+     *                        not available.
+     * @param causeLabel human-readable cause, mirroring what
+     *                   PhantomDebugNotifier would have printed.
+     * @param roll       the chance roll that passed and triggered this
+     *                   attempt (see PhantomEndSpawner#tryEndSpawn), for
+     *                   traceability against the configured spawn-chance
+     *                   setting at the time.
      */
-    public void recordEndSpawnerSuccess(Player nearPlayer) {
+    public void recordEndSpawnerSuccess(Player nearPlayer, Location location, String surfaceMaterial, String causeLabel, double roll) {
         totalEndSpawnerSpawns.increment();
         totalLocationPickAttempts.increment();
         UUID playerId = nearPlayer.getUniqueId();
@@ -155,10 +199,13 @@ public final class PhantomStatsTracker {
         c.lastSpawnedNearbyMillis.set(now);
         c.firstSpawnedNearbyMillis.compareAndSet(0L, now);
 
-        StatsPersistenceSink sink = persistenceSink;
-        if (sink != null) {
-            sink.onEndSpawnerSuccess(playerId, now);
-        }
+        dispatch(PhantomEvent.builder(PhantomEvent.Type.SPAWN_SUCCESS)
+                .player(playerId)
+                .atMillis(now)
+                .location(worldNameOf(location), location.getBlockX(), location.getBlockY(), location.getBlockZ())
+                .surface(surfaceMaterial)
+                .cause(causeLabel)
+                .roll(roll));
     }
 
     /**
@@ -166,15 +213,34 @@ public final class PhantomStatsTracker {
      * always by PhantomSpawnListener's surface/dimension checks). Tracked
      * separately from successes so a success-rate stat can be derived
      * without conflating "we didn't attempt" with "we attempted and were
-     * denied".
+     * denied". No single player is attributable at this call site (see
+     * PhantomEvent's javadoc), but the location/cause are still worth
+     * logging for later inspection.
+     *
+     * @param location   where the vetoed spawn attempt would have occurred.
+     * @param causeLabel human-readable cause, expected to already fold in
+     *                   the triggering player's name if relevant (e.g. via
+     *                   {@code "End-spawner near player " + player.getName()}
+     *                   - see PhantomEndSpawner). Deliberately NOT a
+     *                   separate playerId parameter: PhantomEvent's
+     *                   playerId field is reserved for events genuinely
+     *                   caused BY that player's own actions (spawns near
+     *                   them, their own provocations), whereas a veto is a
+     *                   rejection decision made by PhantomSpawnListener
+     *                   independent of the player - attributing it to them
+     *                   as "their" event would misrepresent whose "fault"
+     *                   it was, even though their presence triggered the
+     *                   attempt.
+     * @param roll       the chance roll that passed and triggered this
+     *                   attempt.
      */
-    public void recordEndSpawnerVetoed() {
+    public void recordEndSpawnerVetoed(Location location, String causeLabel, double roll) {
         totalEndSpawnerVetoedSpawns.increment();
 
-        StatsPersistenceSink sink = persistenceSink;
-        if (sink != null) {
-            sink.onEndSpawnerVetoed();
-        }
+        dispatch(PhantomEvent.builder(PhantomEvent.Type.SPAWN_VETOED)
+                .location(worldNameOf(location), location.getBlockX(), location.getBlockY(), location.getBlockZ())
+                .cause(causeLabel)
+                .roll(roll));
     }
 
     /**
@@ -183,7 +249,7 @@ public final class PhantomStatsTracker {
      * surface block (the "pickSpawnLocation returned null (no allowed
      * surface block found in the sampled column)" condition).
      *
-     * This is distinct from {@link #recordEndSpawnerVetoed()}: a veto means
+     * This is distinct from {@link #recordEndSpawnerVetoed}: a veto means
      * we found a spot and attempted world.spawn() but PhantomSpawnListener
      * (or another plugin) rejected it after the fact, whereas a location-pick
      * miss means we never attempted a spawn at all because no valid column
@@ -195,9 +261,10 @@ public final class PhantomStatsTracker {
      * rather than at PhantomSpawnListener at all.
      *
      * Recorded in two ways so it's visible regardless of setup:
-     *  - A persistent counter (both per-player and server-wide), exposed to
-     *    Plan below, so the *rate* of misses is visible on player and server
-     *    pages without needing debug mode on or console access at all.
+     *  - An event-log row (both per-player and server-wide derivable from
+     *    it), exposed to Plan below, so the *rate* of misses is visible on
+     *    player and server pages without needing debug mode on or console
+     *    access at all.
      *  - A single INFO-level line to the server log, unconditionally (not
      *    gated behind debug.enabled the way PhantomDebugNotifier's chat/console
      *    debug line is). This is intentionally NOT a WARNING: missing a
@@ -216,19 +283,20 @@ public final class PhantomStatsTracker {
         long now = System.currentTimeMillis();
         c.lastLocationPickMissMillis.set(now);
 
+        Location playerLocation = player.getLocation();
         LOGGER.log(Level.INFO, "[AnarchyPhantoms] End-spawn location pick missed for {0} "
                         + "(no allowed surface block found in any sampled column near {1}, {2}, {3})",
                 new Object[]{
                         player.getName(),
-                        player.getLocation().getBlockX(),
-                        player.getLocation().getBlockY(),
-                        player.getLocation().getBlockZ()
+                        playerLocation.getBlockX(),
+                        playerLocation.getBlockY(),
+                        playerLocation.getBlockZ()
                 });
 
-        StatsPersistenceSink sink = persistenceSink;
-        if (sink != null) {
-            sink.onLocationPickMiss(playerId, now);
-        }
+        dispatch(PhantomEvent.builder(PhantomEvent.Type.LOCATION_PICK_MISS)
+                .player(playerId)
+                .atMillis(now)
+                .location(worldNameOf(playerLocation), playerLocation.getBlockX(), playerLocation.getBlockY(), playerLocation.getBlockZ()));
     }
 
     /**
@@ -237,7 +305,7 @@ public final class PhantomStatsTracker {
      * returned true) - one call per genuinely new provocation, not per hit
      * on an already-hostile phantom.
      */
-    public void recordProvocation(Player attacker) {
+    public void recordProvocation(Player attacker, Location phantomLocation, String causeLabel) {
         totalProvocations.increment();
         UUID playerId = attacker.getUniqueId();
         PlayerCounters c = counters(playerId);
@@ -246,9 +314,38 @@ public final class PhantomStatsTracker {
         c.lastProvocationMillis.set(now);
         c.firstProvocationMillis.compareAndSet(0L, now);
 
+        dispatch(PhantomEvent.builder(PhantomEvent.Type.PROVOCATION)
+                .player(playerId)
+                .atMillis(now)
+                .location(worldNameOf(phantomLocation), phantomLocation.getBlockX(), phantomLocation.getBlockY(), phantomLocation.getBlockZ())
+                .cause(causeLabel));
+    }
+
+    /**
+     * Called by PhantomBehaviorListener when a previously-provoked phantom's
+     * provocation window expires and it reverts to passive. Purely a
+     * logged event - no counter tracks this today (nothing in Plan's UI
+     * currently asks "how many provocations expired"), but it's cheap to
+     * capture in the event log for completeness/future use, and it's
+     * exactly the kind of event that used to only ever exist as a
+     * "reverted to passive" debug line and nothing else.
+     */
+    public void recordProvocationExpired(Location phantomLocation, String reasonLabel) {
+        dispatch(PhantomEvent.builder(PhantomEvent.Type.PROVOCATION_EXPIRED)
+                .location(worldNameOf(phantomLocation), phantomLocation.getBlockX(), phantomLocation.getBlockY(), phantomLocation.getBlockZ())
+                .cause(reasonLabel));
+    }
+
+    private static String worldNameOf(Location location) {
+        World world = location.getWorld();
+        return world != null ? world.getName() : null;
+    }
+
+    /** Builds the event (stamping the current build's git commit info) and fires it at the persistence sink, if one is wired up. */
+    private void dispatch(PhantomEvent.Builder builder) {
         StatsPersistenceSink sink = persistenceSink;
         if (sink != null) {
-            sink.onProvocation(playerId, now);
+            sink.onEvent(builder.build(buildInfo));
         }
     }
 
@@ -288,48 +385,6 @@ public final class PhantomStatsTracker {
     }
 
     /**
-     * Fraction of pickSpawnLocation calls (successful spawn attempts + location-pick
-     * misses) that missed entirely, in [0.0, 1.0]. This is the "how often is
-     * the End-spawner not even finding a place to try" rate discussed in
-     * recordLocationPickMiss's javadoc - kept distinct from
-     * getEndSpawnerSuccessRate(), which only covers attempts that got as far
-     * as world.spawn(). Returns 0.0 if no attempts have been made yet.
-     */
-    public double getLocationPickMissRate() {
-        long misses = totalLocationPickMisses.sum();
-        long attempts = totalLocationPickAttempts.sum();
-        if (attempts == 0L) {
-            return 0.0;
-        }
-        return misses / (double) attempts;
-    }
-
-    /** Epoch millis of the last time a phantom was actively spawned near this player, or 0 if never. */
-    public long getLastSpawnedNearbyMillis(UUID playerId) {
-        return peek(playerId).lastSpawnedNearbyMillis.get();
-    }
-
-    /** Epoch millis of the first time a phantom was actively spawned near this player, or 0 if never. */
-    public long getFirstSpawnedNearbyMillis(UUID playerId) {
-        return peek(playerId).firstSpawnedNearbyMillis.get();
-    }
-
-    /** Epoch millis of this player's last provocation, or 0 if they've never provoked one. */
-    public long getLastProvocationMillis(UUID playerId) {
-        return peek(playerId).lastProvocationMillis.get();
-    }
-
-    /** Epoch millis of this player's first-ever provocation, or 0 if they've never provoked one. */
-    public long getFirstProvocationMillis(UUID playerId) {
-        return peek(playerId).firstProvocationMillis.get();
-    }
-
-    /** Epoch millis of the last location-pick miss attributed to this player, or 0 if none yet. */
-    public long getLastLocationPickMissMillis(UUID playerId) {
-        return peek(playerId).lastLocationPickMissMillis.get();
-    }
-
-    /**
      * Fraction of attempted End-spawner placements (success + vetoed) that
      * actually resulted in a live phantom, in [0.0, 1.0]. Returns 1.0 if no
      * attempts have been made yet, treating "no data" as "nothing has gone
@@ -348,6 +403,43 @@ public final class PhantomStatsTracker {
     /** Live count of phantoms currently spawned/tracked as active near this player, as of the last spawn/despawn this tracker saw. */
     public long getActivePhantomsNear(UUID playerId) {
         return Math.max(0L, peek(playerId).activeNearby.get());
+    }
+
+    /** Epoch millis of the first time a phantom was actively spawned near this player, or 0 if never. */
+    public long getFirstSpawnedNearbyMillis(UUID playerId) {
+        return peek(playerId).firstSpawnedNearbyMillis.get();
+    }
+
+    /** Epoch millis of the last time a phantom was actively spawned near this player, or 0 if never. */
+    public long getLastSpawnedNearbyMillis(UUID playerId) {
+        return peek(playerId).lastSpawnedNearbyMillis.get();
+    }
+
+    /** Epoch millis of the first time this player provoked a phantom, or 0 if never. */
+    public long getFirstProvocationMillis(UUID playerId) {
+        return peek(playerId).firstProvocationMillis.get();
+    }
+
+    /** Epoch millis of the last time this player provoked a phantom, or 0 if never. */
+    public long getLastProvocationMillis(UUID playerId) {
+        return peek(playerId).lastProvocationMillis.get();
+    }
+
+    /**
+     * Fraction of pickSpawnLocation calls (successful spawn attempts + location-pick
+     * misses) that missed entirely, in [0.0, 1.0]. This is the "how often is
+     * the End-spawner not even finding a place to try" rate discussed in
+     * recordLocationPickMiss's javadoc - kept distinct from
+     * getEndSpawnerSuccessRate(), which only covers attempts that got as far
+     * as world.spawn(). Returns 0.0 if no attempts have been made yet.
+     */
+    public double getLocationPickMissRate() {
+        long misses = totalLocationPickMisses.sum();
+        long attempts = totalLocationPickAttempts.sum();
+        if (attempts == 0L) {
+            return 0.0;
+        }
+        return misses / (double) attempts;
     }
 
     /**
@@ -406,36 +498,35 @@ public final class PhantomStatsTracker {
     }
 
     /**
-     * Optional write-through target for this tracker's counter updates,
+     * Optional write-through target for this tracker's dispatched events,
      * implemented by PlanStatsRepository and wired in by PlanHook only when
      * Plan Player Analytics is installed and its Query API is available.
      *
      * Deliberately package-private and free of any Plan import itself
-     * (UUID/long parameters only) - PhantomStatsTracker must stay loadable
-     * with or without Plan present, so this interface can't reference any
-     * Plan type without reintroducing the exact NoClassDefFoundError risk
-     * PlanHook's isolation is meant to prevent. PlanStatsRepository is what
-     * bridges the two: it implements this plain interface on one side and
-     * holds the Plan QueryService on the other.
+     * (PhantomEvent is a plain record with no Plan types in it) -
+     * PhantomStatsTracker must stay loadable with or without Plan present,
+     * so this interface can't reference any Plan type without reintroducing
+     * the exact NoClassDefFoundError risk PlanHook's isolation is meant to
+     * prevent. PlanStatsRepository is what bridges the two: it implements
+     * this plain interface on one side and holds the Plan QueryService on
+     * the other.
      *
-     * Every method here is called synchronously from the same hot call
-     * sites as the corresponding PhantomStatsTracker#record* method
-     * (including Folia per-entity/per-region scheduler threads), so
-     * implementations MUST return promptly and push their actual I/O onto
-     * Plan's own async QueryService#execute rather than blocking here.
+     * A single onEvent(PhantomEvent) method, replacing the old design's four
+     * separate on*(...) methods (one per event type with its own bespoke
+     * parameter list) - PhantomEvent already carries everything any event
+     * type needs (with unused fields left null), so a single method keeps
+     * this interface stable as new PhantomEvent.Type values are added,
+     * rather than needing a new interface method (and a new
+     * PlanStatsRepository write method) every time.
+     *
+     * Called synchronously from the same hot call sites as the
+     * corresponding PhantomStatsTracker#record* method (including Folia
+     * per-entity/per-region scheduler threads), so implementations MUST
+     * return promptly and push their actual I/O onto Plan's own async
+     * QueryService#execute rather than blocking here.
      */
     interface StatsPersistenceSink {
-        /** Mirrors {@link #recordEndSpawnerSuccess}. {@code atMillis} is the exact instant already recorded in memory, kept identical rather than re-read to avoid any skew between the two. */
-        void onEndSpawnerSuccess(UUID playerId, long atMillis);
-
-        /** Mirrors {@link #recordEndSpawnerVetoed}. Server-wide only; no player is attributable at this call site (see PhantomEndSpawner). */
-        void onEndSpawnerVetoed();
-
-        /** Mirrors {@link #recordLocationPickMiss}. {@code atMillis} is the exact instant already recorded in memory. */
-        void onLocationPickMiss(UUID playerId, long atMillis);
-
-        /** Mirrors {@link #recordProvocation}. {@code atMillis} is the exact instant already recorded in memory. */
-        void onProvocation(UUID playerId, long atMillis);
+        void onEvent(PhantomEvent event);
     }
 
     /**
