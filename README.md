@@ -9,7 +9,7 @@ A lightweight Paper/Folia plugin that brings Phantoms to anarchy-style End serve
 - **Valid surface required** — Phantoms only spawn above a real, known end stone, chorus plant, or chorus flower surface (configurable materials and search depth), never over open void.
 - **Per-player spawn limits** — Spawn chance, check radius, and a max-phantoms-per-player cap are all configurable, so spawning scales instead of flooding a player.
 - **Passive until attacked** — Phantoms won't target or swoop at players on their own. A phantom only becomes hostile toward players after a player deals damage to it.
-- **Actually dangerous once provoked** — A provoked phantom's attack damage is multiplied (configurable, default 3x vanilla) and it periodically re-targets and closes in on its attacker instead of vanilla's usual single-swoop-then-idle-for-several-seconds pattern.
+- **Actually dangerous once provoked** — A provoked phantom keeps coming back after whoever last hit it, swoop after swoop, for the whole provocation window (vanilla drops its target after every swoop, and Paper only lets phantoms re-target insomniacs). Its attack damage is multiplied (configurable, default 3x), and with `relentless-reengagement` it bites on contact and shrugs off players' knockback, so fighting back doesn't cancel every attack. Provocation survives chunk unloads and restarts.
 - **Silent until provoked** — Ambient screech/flap/swoop sounds are suppressed for phantoms that haven't been attacked yet. Once provoked, sounds play normally.
 - **Per-entity, not per-server** — Provocation is tracked on the individual phantom (via its persistent data), so one aggravated phantom doesn't flip every phantom on the map.
 - **Deliberate spawns are untouched** — Spawns from spawn eggs, commands, or other plugins are left alone; only natural/environmental spawns are governed, so admins keep full control when they want it.
@@ -56,10 +56,11 @@ The built jar will be in `target/anarchy-phantoms-<version>.jar`.
 mvn test
 ```
 
-A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (38 tests across 6 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
+A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (66 tests across 7 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
 
 - **Spawn gating** (`PhantomSpawnListenerTest`) — overworld spawns vetoed, End spawns allowed only above a valid surface, void/no-surface spawns vetoed, spawn eggs/commands left ungoverned, non-phantom entities ignored.
 - **Passive-until-attacked behavior** (`PhantomBehaviorListenerTest`) — unprovoked phantoms can't target players, provoked ones can, non-player damage doesn't provoke, provocation is per-entity.
+- **Pursuit once provoked** (`PhantomPursuitTest`) — a provoked phantom re-targets its attacker after vanilla drops the target post-swoop, every hit re-engages it (including from a different player, or on a phantom left with a stale flag), provocation resumes after a reload and lapses cleanly, the damage boost scales the real base and doesn't stack, and players' knockback is ignored only while provoked.
 - **Silent-until-provoked sounds** (`PhantomSoundListenerTest`) — silent on spawn, un-silenced on provocation.
 - **Provocation state** (`PhantomProvocationTrackerTest`) — the PDC-backed provoked/provoked-at-tick flag in isolation.
 - **Config edge cases** (`PluginSettingsTest`) — `surface-check-depth` and `spawn-chance` clamping, unknown-material handling, debug runtime-override precedence.
@@ -103,18 +104,20 @@ phantoms:
   # Set to -1 to make provocation permanent for that phantom's lifetime.
   provoked-duration-ticks: 6000
 
-  # Multiplier applied to a provoked phantom's base attack damage (vanilla
-  # base is 2 on Easy, 4 on Normal, 6 on Hard). 1.0 = vanilla damage. This is
-  # what makes a provoked phantom actually dangerous instead of a one-hit
-  # nuisance - provoked-duration-ticks only controls how long it stays
-  # hostile, not how hard it hits.
+  # Multiplier applied to a provoked phantom's attack damage while it stays
+  # provoked (removed again when it calms down). 1.0 = vanilla damage. A
+  # size-0 phantom (every phantom this plugin spawns) has a base of 2, so the
+  # default 3.0 makes each bite 6 before difficulty scaling and armor.
   provoked-damage-multiplier: 3.0
 
-  # If true, provoked phantoms periodically re-target their attacker and get
-  # a velocity nudge toward them (~every 0.75s) instead of relying entirely
-  # on vanilla's own swoop-then-circle-for-several-seconds attack pattern.
-  # This is what stops a provoked phantom from hitting once and then
-  # drifting off for a long stretch before trying again.
+  # Provoked phantoms always go back after their attacker after each swoop
+  # (vanilla drops the target and, on Paper, won't pick a non-insomniac
+  # player back up). On top of that, if true:
+  #  - a provoked phantom bites its attacker whenever it touches them, even
+  #    if the player's own hit just cancelled its swoop,
+  #  - players' hits don't knock a provoked phantom back out of its dive,
+  #  - it's nudged toward its attacker roughly every 3/4 second.
+  # Without this, a player who keeps hitting back is almost never hit.
   relentless-reengagement: true
 
   # Active End spawning. Vanilla has NO natural phantom spawn cycle in The
