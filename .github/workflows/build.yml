@@ -308,6 +308,10 @@ jobs:
           PLAN_MODE: ${{ matrix.plan }}
           PLAN_JAR_URL: ${{ env.PLAN_JAR_URL }}
           JAR_PATH: dist/${{ needs.build.outputs.jar_name }}
+          # Authenticates the GitHub API lookup of Plan's latest release.
+          # Unauthenticated calls share a 60/hour limit per runner IP, and
+          # every plan=plan leg makes one, which made those legs flaky.
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/workflows/scripts/smoke-test.sh
 
       - name: Upload server log

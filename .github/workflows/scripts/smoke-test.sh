@@ -16,6 +16,9 @@
 #               PLAN_JAR_URL (direct download URL for Plan.jar, only used
 #                 when PLAN_MODE=plan; if unset, resolved automatically via
 #                 the GitHub Releases API - see resolve_plan_jar_url below)
+#               GH_TOKEN (GitHub token for that API lookup; the workflow
+#                 passes github.token. Optional, but unauthenticated calls
+#                 are rate-limited per runner IP)
 #
 # TARGET_CHANNEL exists for pinned matrix entries (see generate-matrix.sh's
 # PINNED_PAPER_VERSIONS) that were added to the matrix without ever having a
@@ -61,21 +64,31 @@ fi
 # convenience URL only works if the newest release happens to have an asset
 # literally named "Plan.jar" - Plan's release history shows this has NOT
 # always been true (many past releases shipped versioned names like
-# "Plan-5.2-build-1174.jar"), so hardcoding it is fragile. Falls back to the
-# fixed URL only if the API call itself fails (e.g. transient GitHub API
-# rate-limiting) - better to attempt the well-known URL than to fail the
-# whole leg on an API hiccup.
+# "Plan-5.2-build-1174.jar", and 5.9 ships "Plan-5.9-build-3904.jar"), so
+# hardcoding it is fragile. There is deliberately no fixed-URL fallback any
+# more: it 404s whenever the latest release uses a versioned name, so it
+# only ever turned an API hiccup into a misleading download error.
+#
+# The API call is authenticated with GH_TOKEN when set (the workflow passes
+# github.token): unauthenticated calls share a 60/hour limit per runner IP,
+# and every plan=plan leg makes one. Transient failures are retried.
 resolve_plan_jar_url() {
   if [ -n "$PLAN_JAR_URL" ]; then
     return 0
   fi
 
   local api_response asset_url
-  api_response=$(curl -sf -H "User-Agent: $UA" -H "Accept: application/vnd.github+json" \
+  local auth_header=()
+  if [ -n "${GH_TOKEN:-}" ]; then
+    auth_header=(-H "Authorization: Bearer $GH_TOKEN")
+  fi
+  # -S (with -s) still prints curl's error, e.g. "The requested URL returned
+  # error: 403", so a failure says why instead of failing silently.
+  api_response=$(curl -sSf --retry 3 --retry-delay 5 --retry-all-errors \
+    -H "User-Agent: $UA" -H "Accept: application/vnd.github+json" "${auth_header[@]}" \
     "https://api.github.com/repos/plan-player-analytics/Plan/releases/latest") || {
-    echo "::warning::Could not query GitHub API for Plan's latest release - falling back to the fixed .../releases/latest/download/Plan.jar URL."
-    PLAN_JAR_URL="https://github.com/plan-player-analytics/Plan/releases/latest/download/Plan.jar"
-    return 0
+    echo "::error::Could not query the GitHub API for Plan's latest release (see curl error above)."
+    return 1
   }
 
   # Prefer an asset literally named "Plan.jar" (case-insensitive) if present;
@@ -146,7 +159,7 @@ run_smoke_test() {
       return 1
     fi
     echo "Downloading: $PLAN_JAR_URL"
-    if ! curl -sfL -H "User-Agent: $UA" -o "$WORKDIR/plugins/Plan.jar" "$PLAN_JAR_URL"; then
+    if ! curl -sSfL --retry 3 --retry-delay 5 --retry-all-errors -H "User-Agent: $UA" -o "$WORKDIR/plugins/Plan.jar" "$PLAN_JAR_URL"; then
       echo "::error::Could not download Plan.jar from $PLAN_JAR_URL"
       echo "::endgroup::"
       return 1
