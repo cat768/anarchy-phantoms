@@ -89,6 +89,22 @@ class AnarchyPhantomsTabCompleterTest extends PluginTestBase {
     }
 
     @Test
+    void errorlogIsSuggestedAndOffersTheStateThatWouldChangeSomethingFirst() {
+        assertEquals(List.of("errorlog"), complete("e"));
+        assertEquals(List.of("errorlog"), complete("ERR"));
+
+        assertTrue(plugin.getSettings().isPlanErrorLoggingEnabled(), "On by default");
+        assertEquals(List.of("off", "on"), complete("errorlog", ""));
+
+        plugin.getSettings().setPlanErrorLoggingEnabled(false);
+        assertEquals(List.of("on", "off"), complete("errorlog", ""));
+
+        assertEquals(List.of("on", "off"), complete("errorlog", "o"));
+        assertEquals(List.of("off"), complete("errorlog", "of"));
+        assertTrue(complete("errorlog", "off", "").isEmpty());
+    }
+
+    @Test
     void gitSuggestsItsSubcommands() {
         assertEquals(List.of("info", "history"), complete("git", ""));
         assertEquals(List.of("history"), complete("git", "h"));

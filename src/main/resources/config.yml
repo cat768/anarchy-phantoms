@@ -89,3 +89,10 @@ plan-integration:
   # Lifetime totals (spawn counts, first/last dates) are always kept.
   # 0 = keep every event forever.
   event-retention-days: 30
+
+  # Also log AnarchyPhantoms' own warnings and errors (anything it writes to
+  # the server log at WARNING or SEVERE) to Plan, in the same event log, with
+  # the build hash of the version that logged them. They show in the panel's
+  # Plugin Errors table and counts. At most 30 a minute are stored.
+  # Toggle in-game with /ap errorlog <on|off> (that also updates this line).
+  log-errors: true

@@ -12,7 +12,8 @@ import java.util.logging.Logger;
 /**
  * The one place gameplay code reports phantom activity. Each {@code record*}
  * method turns raw context from a call site (PhantomEndSpawner,
- * PhantomBehaviorListener, PhantomAggressionTuner) into a {@link PhantomEvent}
+ * PhantomBehaviorListener, PhantomAggressionTuner, and PluginErrorLogHandler
+ * for the plugin's own warnings and errors) into a {@link PhantomEvent}
  * and hands it to the optional {@link StatsPersistenceSink}.
  *
  * <p><b>No lifetime counters live here.</b> When Plan is installed, the
@@ -125,6 +126,22 @@ public final class PhantomStatsTracker {
                 .player(provokerId, provokerName)
                 .location(worldNameOf(phantomLocation), phantomLocation.getBlockX(), phantomLocation.getBlockY(), phantomLocation.getBlockZ())
                 .cause(reasonLabel));
+    }
+
+    /**
+     * AnarchyPhantoms logged a warning or error (fed by
+     * {@link PluginErrorLogHandler}). Not tied to a player or a place; the
+     * build hash stamped on it says which plugin version logged it.
+     *
+     * @param severe   true for SEVERE, false for WARNING.
+     * @param message  the logged text, with any exception summarized.
+     * @param atMillis when it was logged (it may be reported a little later,
+     *                 e.g. warnings from startup).
+     */
+    public void recordPluginProblem(boolean severe, String message, long atMillis) {
+        publish(PhantomEvent.builder(severe ? PhantomEvent.Type.PLUGIN_ERROR : PhantomEvent.Type.PLUGIN_WARNING)
+                .atMillis(atMillis)
+                .cause(message));
     }
 
     /**

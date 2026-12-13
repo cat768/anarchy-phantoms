@@ -94,7 +94,7 @@ class PlanStatsRepositoryTest {
         assertEquals(1, repository.loadPlayerTotals(BOB).locationMisses());
         assertEquals(PlanStatsRepository.PlayerTotals.NONE, repository.loadPlayerTotals(UUID.randomUUID()));
 
-        assertEquals(new PlanStatsRepository.ServerTotals(2, 1, 1, 1, 1), repository.loadServerTotals());
+        assertEquals(new PlanStatsRepository.ServerTotals(2, 1, 1, 1, 1, 0, 0), repository.loadServerTotals());
         assertTrue(database.planErrors.isEmpty(), database.planErrors.toString());
     }
 
@@ -175,7 +175,7 @@ class PlanStatsRepositoryTest {
         assertTrue(report.rebuiltTotals());
         assertEquals(2, report.playersWithTotals());
         assertEquals(new PlanStatsRepository.PlayerTotals(2, 1, 0, 100, 300, 200, 200), repository.loadPlayerTotals(ALICE));
-        assertEquals(new PlanStatsRepository.ServerTotals(2, 1, 1, 1, 1), repository.loadServerTotals());
+        assertEquals(new PlanStatsRepository.ServerTotals(2, 1, 1, 1, 1, 0, 0), repository.loadServerTotals());
         assertEquals(6, repository.loadRecentServerEvents(50).size(), "Old events stay readable");
         assertEveryRowHasASevenCharacterHash();
         assertEquals(1, database.count("SELECT COUNT(*) FROM " + PlanStatsRepository.EVENTS + " WHERE git_commit = 'old1234'"
@@ -266,6 +266,68 @@ class PlanStatsRepositoryTest {
         repository.writeBatch(List.of(event));
 
         assertEquals(255, repository.loadRecentEventsForPlayer(ALICE, 1).get(0).causeLabel().length());
+    }
+
+    // ---- The plugin's own warnings and errors ----
+
+    private static PhantomEvent problem(PhantomEvent.Type type, String message, long at) {
+        return PhantomEvent.builder(type).atMillis(at).cause(message).build("abc1234", false);
+    }
+
+    @Test
+    void pluginProblemsAreCountedAndKeptOutOfTheActivityTimeline() {
+        repository.initializeSchema();
+        repository.writeBatch(List.of(
+                event(PhantomEvent.Type.SPAWN_SUCCESS, ALICE, 1_000),
+                problem(PhantomEvent.Type.PLUGIN_WARNING, "Unknown material in allowed-surface-blocks: STONEE", 2_000),
+                problem(PhantomEvent.Type.PLUGIN_ERROR, "Something broke | IllegalStateException: boom", 3_000),
+                problem(PhantomEvent.Type.PLUGIN_WARNING, "Again", 4_000)));
+
+        assertEquals(new PlanStatsRepository.ServerTotals(1, 0, 0, 0, 0, 2, 1), repository.loadServerTotals());
+        assertEquals(PlanStatsRepository.PlayerTotals.NONE.provocations(), repository.loadPlayerTotals(ALICE).provocations());
+
+        List<PhantomEvent> activity = repository.loadRecentServerEvents(50);
+        assertEquals(1, activity.size(), "Plugin problems must not crowd phantom activity out of its table");
+        assertEquals(PhantomEvent.Type.SPAWN_SUCCESS, activity.get(0).type());
+
+        List<PhantomEvent> problems = repository.loadRecentPluginProblems(50);
+        assertEquals(3, problems.size());
+        assertEquals("Again", problems.get(0).causeLabel(), "Newest first");
+        assertEquals(PhantomEvent.Type.PLUGIN_ERROR, problems.get(1).type());
+        assertNull(problems.get(1).playerId());
+        assertEquals("abc1234", problems.get(1).gitCommitAbbrev(), "Stamped with the build that logged it");
+        assertTrue(database.planErrors.isEmpty(), database.planErrors.toString());
+    }
+
+    @Test
+    void rebuiltTotalsIncludePluginProblems() throws Exception {
+        repository.initializeSchema();
+        repository.writeBatch(List.of(
+                problem(PhantomEvent.Type.PLUGIN_WARNING, "w", 1_000),
+                problem(PhantomEvent.Type.PLUGIN_ERROR, "e", 2_000)));
+        database.run("DELETE FROM " + PlanStatsRepository.SERVER_TOTALS);
+
+        assertTrue(new PlanStatsRepository(database.newService(SERVER), SERVER, BUILD, false).initializeSchema().rebuiltTotals());
+
+        assertEquals(new PlanStatsRepository.ServerTotals(0, 0, 0, 0, 0, 1, 1), repository.loadServerTotals());
+    }
+
+    @Test
+    void anExistingTotalsTableGainsTheProblemCountersKeepingItsNumbers() throws Exception {
+        // The server totals table exactly as the previous release created it.
+        database.run("CREATE TABLE " + PlanStatsRepository.SERVER_TOTALS + " (server_uuid varchar(36) NOT NULL PRIMARY KEY,"
+                        + "spawns bigint NOT NULL DEFAULT 0,vetoed bigint NOT NULL DEFAULT 0,provocations bigint NOT NULL DEFAULT 0,"
+                        + "location_misses bigint NOT NULL DEFAULT 0,calmed_down bigint NOT NULL DEFAULT 0,"
+                        + "git_commit varchar(40) NOT NULL DEFAULT 'unknown',git_dirty boolean NOT NULL DEFAULT false)",
+                "INSERT INTO " + PlanStatsRepository.SERVER_TOTALS + " VALUES ('" + SERVER + "', 7, 6, 5, 4, 3, 'old1234', 0)");
+
+        PlanStatsRepository.SchemaReport report = repository.initializeSchema();
+
+        assertFalse(report.rebuiltTotals(), "The existing totals are kept, not rebuilt from the (empty) event log");
+        assertEquals(new PlanStatsRepository.ServerTotals(7, 6, 5, 4, 3, 0, 0), repository.loadServerTotals());
+        repository.writeBatch(List.of(problem(PhantomEvent.Type.PLUGIN_ERROR, "e", 1_000)));
+        assertEquals(new PlanStatsRepository.ServerTotals(7, 6, 5, 4, 3, 0, 1), repository.loadServerTotals());
+        assertTrue(database.planErrors.isEmpty(), database.planErrors.toString());
     }
 
     // ---- Every row carries the 7-character build hash ----

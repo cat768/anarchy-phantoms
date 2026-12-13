@@ -31,8 +31,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       retention period.</li>
  *   <li>{@value #PLAYER_TOTALS}: one row per (server, player) with lifetime
  *       counts and first/last timestamps.</li>
- *   <li>{@value #SERVER_TOTALS}: one row per server with lifetime totals.</li>
+ *   <li>{@value #SERVER_TOTALS}: one row per server with lifetime totals,
+ *       including how many warnings/errors the plugin itself logged (see
+ *       {@link PluginErrorLogHandler}).</li>
  * </ul>
+ * The plugin's own warnings and errors are rows in the same event log
+ * ({@code PLUGIN_WARNING} / {@code PLUGIN_ERROR}, message in
+ * {@code cause_label}), read separately from phantom activity so they never
+ * crowd it out of the recent-activity tables.
  * <b>Every row in all three tables carries the 7-character git commit of
  * the plugin build that wrote it</b> ({@code git_commit}, plus
  * {@code git_dirty} for builds with uncommitted changes). On an event that's
@@ -81,6 +87,11 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
 
     static final int PLAYER_TIMELINE_LIMIT = 25;
     static final int SERVER_TIMELINE_LIMIT = 50;
+    static final int PLUGIN_PROBLEM_TIMELINE_LIMIT = 25;
+
+    /** SQL list of the event types that are plugin problems rather than phantom activity. */
+    private static final String PLUGIN_PROBLEM_TYPES =
+            "('" + PhantomEvent.Type.PLUGIN_WARNING.name() + "', '" + PhantomEvent.Type.PLUGIN_ERROR.name() + "')";
 
     /** How long a write waits for Plan's transaction queue before checking whether it can safely give up. */
     private static final long WRITE_WAIT_SECONDS = 60L;
@@ -163,6 +174,9 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
         ensureIndex("idx_ap_events_server_player", EVENTS, "server_uuid, uuid, at_millis");
         ensureIndex("idx_ap_events_uuid_time", EVENTS, "uuid, at_millis");
         ensureIndex("idx_ap_events_build", EVENTS, "git_commit, at_millis");
+        // The Plugin Errors table looks up a handful of rare rows among
+        // every phantom event; without this it would scan the whole log.
+        ensureIndex("idx_ap_events_server_type", EVENTS, "server_uuid, event_type, at_millis");
 
         if (!tableExists(PLAYER_TOTALS)) {
             executeAndAwait(createPlayerTotalsTableSql(), PreparedStatement::execute);
@@ -175,6 +189,10 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
             ensureColumn(table, "git_commit", BUILD_COMMIT_COLUMN);
             ensureColumn(table, "git_dirty", BUILD_DIRTY_COLUMN);
         }
+        // Added after schema version 2 shipped. Starting at 0 is right: no
+        // build before these columns logged plugin problems.
+        ensureColumn(SERVER_TOTALS, "plugin_warnings", COUNTER_COLUMN);
+        ensureColumn(SERVER_TOTALS, "plugin_errors", COUNTER_COLUMN);
 
         // This server's totals row is written in the same transaction as
         // every batch of events, so if it's missing, the totals have never
@@ -212,6 +230,7 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
     /** Kept at varchar(40) to match the version-1 event log; values are always 7 characters. */
     private static final String BUILD_COMMIT_COLUMN = "varchar(40) NOT NULL DEFAULT 'unknown'";
     private static final String BUILD_DIRTY_COLUMN = "boolean NOT NULL DEFAULT false";
+    private static final String COUNTER_COLUMN = "bigint NOT NULL DEFAULT 0";
 
     private static String createPlayerTotalsTableSql() {
         return "CREATE TABLE IF NOT EXISTS " + PLAYER_TOTALS + " ("
@@ -239,6 +258,8 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
                 + "provocations bigint NOT NULL DEFAULT 0,"
                 + "location_misses bigint NOT NULL DEFAULT 0,"
                 + "calmed_down bigint NOT NULL DEFAULT 0,"
+                + "plugin_warnings " + COUNTER_COLUMN + ","
+                + "plugin_errors " + COUNTER_COLUMN + ","
                 + "git_commit " + BUILD_COMMIT_COLUMN + ","
                 + "git_dirty " + BUILD_DIRTY_COLUMN
                 + ")";
@@ -329,13 +350,16 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
                 + " GROUP BY server_uuid, uuid"
                 + " HAVING SUM(CASE WHEN event_type IN ('SPAWN_SUCCESS', 'PROVOCATION', 'LOCATION_PICK_MISS') THEN 1 ELSE 0 END) > 0";
         String rebuildServer = "INSERT INTO " + SERVER_TOTALS
-                + " (server_uuid, spawns, vetoed, provocations, location_misses, calmed_down, git_commit, git_dirty)"
+                + " (server_uuid, spawns, vetoed, provocations, location_misses, calmed_down,"
+                + " plugin_warnings, plugin_errors, git_commit, git_dirty)"
                 + " SELECT ?,"
                 + " COALESCE(SUM(CASE WHEN event_type = 'SPAWN_SUCCESS' THEN 1 ELSE 0 END), 0),"
                 + " COALESCE(SUM(CASE WHEN event_type = 'SPAWN_VETOED' THEN 1 ELSE 0 END), 0),"
                 + " COALESCE(SUM(CASE WHEN event_type = 'PROVOCATION' THEN 1 ELSE 0 END), 0),"
                 + " COALESCE(SUM(CASE WHEN event_type = 'LOCATION_PICK_MISS' THEN 1 ELSE 0 END), 0),"
                 + " COALESCE(SUM(CASE WHEN event_type = 'PROVOCATION_EXPIRED' THEN 1 ELSE 0 END), 0),"
+                + " COALESCE(SUM(CASE WHEN event_type = 'PLUGIN_WARNING' THEN 1 ELSE 0 END), 0),"
+                + " COALESCE(SUM(CASE WHEN event_type = 'PLUGIN_ERROR' THEN 1 ELSE 0 END), 0),"
                 + " ?, ?"
                 + " FROM " + EVENTS + " WHERE server_uuid = ?";
 
@@ -460,10 +484,12 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
 
     private String upsertServerTotalsSql() {
         String insert = "INSERT INTO " + SERVER_TOTALS
-                + " (server_uuid, spawns, vetoed, provocations, location_misses, calmed_down, git_commit, git_dirty)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+                + " (server_uuid, spawns, vetoed, provocations, location_misses, calmed_down,"
+                + " plugin_warnings, plugin_errors, git_commit, git_dirty)"
+                + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         return insert + upsertClause("server_uuid",
                 sum("spawns"), sum("vetoed"), sum("provocations"), sum("location_misses"), sum("calmed_down"),
+                sum("plugin_warnings"), sum("plugin_errors"),
                 replace("git_commit"), replace("git_dirty"));
     }
 
@@ -567,9 +593,10 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
         static final PlayerTotals NONE = new PlayerTotals(0, 0, 0, 0, 0, 0, 0);
     }
 
-    /** Lifetime numbers for this server. */
-    record ServerTotals(long spawns, long vetoed, long provocations, long locationMisses, long calmedDown) {
-        static final ServerTotals NONE = new ServerTotals(0, 0, 0, 0, 0);
+    /** Lifetime numbers for this server, including the plugin's own logged warnings and errors. */
+    record ServerTotals(long spawns, long vetoed, long provocations, long locationMisses, long calmedDown,
+                        long pluginWarnings, long pluginErrors) {
+        static final ServerTotals NONE = new ServerTotals(0, 0, 0, 0, 0, 0, 0);
     }
 
     PlayerTotals loadPlayerTotals(UUID playerId) {
@@ -590,15 +617,16 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
     }
 
     ServerTotals loadServerTotals() {
-        String sql = "SELECT spawns, vetoed, provocations, location_misses, calmed_down FROM " + SERVER_TOTALS
-                + " WHERE server_uuid = ?";
+        String sql = "SELECT spawns, vetoed, provocations, location_misses, calmed_down, plugin_warnings, plugin_errors"
+                + " FROM " + SERVER_TOTALS + " WHERE server_uuid = ?";
         return db.query(sql, statement -> {
             statement.setString(1, serverUuid);
             try (ResultSet set = statement.executeQuery()) {
                 if (!set.next()) {
                     return ServerTotals.NONE;
                 }
-                return new ServerTotals(set.getLong(1), set.getLong(2), set.getLong(3), set.getLong(4), set.getLong(5));
+                return new ServerTotals(set.getLong(1), set.getLong(2), set.getLong(3), set.getLong(4), set.getLong(5),
+                        set.getLong(6), set.getLong(7));
             }
         });
     }
@@ -614,10 +642,26 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
         });
     }
 
-    /** This server's most recent events (every player, plus unattributed ones), newest first. */
+    /**
+     * This server's most recent phantom activity (every player, plus
+     * unattributed events), newest first. Plugin warnings/errors are left
+     * out: see {@link #loadRecentPluginProblems}.
+     */
     List<PhantomEvent> loadRecentServerEvents(int limit) {
         String sql = "SELECT " + EVENT_COLUMNS + " FROM " + EVENTS
-                + " WHERE server_uuid = ? ORDER BY at_millis DESC, id DESC LIMIT " + Math.max(1, limit);
+                + " WHERE server_uuid = ? AND event_type NOT IN " + PLUGIN_PROBLEM_TYPES
+                + " ORDER BY at_millis DESC, id DESC LIMIT " + Math.max(1, limit);
+        return db.query(sql, statement -> {
+            statement.setString(1, serverUuid);
+            return readEvents(statement);
+        });
+    }
+
+    /** The plugin's own most recent warnings and errors on this server, newest first. */
+    List<PhantomEvent> loadRecentPluginProblems(int limit) {
+        String sql = "SELECT " + EVENT_COLUMNS + " FROM " + EVENTS
+                + " WHERE server_uuid = ? AND event_type IN " + PLUGIN_PROBLEM_TYPES
+                + " ORDER BY at_millis DESC, id DESC LIMIT " + Math.max(1, limit);
         return db.query(sql, statement -> {
             statement.setString(1, serverUuid);
             return readEvents(statement);
@@ -818,7 +862,7 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
                     lastMiss = lastMiss == null ? at : Math.max(lastMiss, at);
                 }
                 default -> {
-                    // Calm-downs and vetoes are logged, but aren't per-player totals.
+                    // Calm-downs, vetoes and plugin problems are logged, but aren't per-player totals.
                     return;
                 }
             }
@@ -853,6 +897,8 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
         long provocations;
         long misses;
         long calmedDown;
+        long pluginWarnings;
+        long pluginErrors;
         String gitCommit;
         boolean gitDirty;
 
@@ -865,6 +911,8 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
                 case PROVOCATION -> provocations++;
                 case LOCATION_PICK_MISS -> misses++;
                 case PROVOCATION_EXPIRED -> calmedDown++;
+                case PLUGIN_WARNING -> pluginWarnings++;
+                case PLUGIN_ERROR -> pluginErrors++;
             }
         }
 
@@ -875,8 +923,10 @@ final class PlanStatsRepository implements PhantomEventWriter.EventStore {
             statement.setLong(4, provocations);
             statement.setLong(5, misses);
             statement.setLong(6, calmedDown);
-            statement.setString(7, BuildInfo.toShortHash(gitCommit));
-            statement.setBoolean(8, gitDirty);
+            statement.setLong(7, pluginWarnings);
+            statement.setLong(8, pluginErrors);
+            statement.setString(9, BuildInfo.toShortHash(gitCommit));
+            statement.setBoolean(10, gitDirty);
         }
     }
 }

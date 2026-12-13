@@ -26,7 +26,8 @@ import java.util.UUID;
  * @param y               block Y, or null if not applicable.
  * @param z               block Z, or null if not applicable.
  * @param surfaceMaterial surface block below a spawn (e.g. "END_STONE"), or null.
- * @param causeLabel      human-readable cause, e.g. "attacked by player Notch", or null.
+ * @param causeLabel      human-readable cause, e.g. "attacked by player Notch",
+ *                        the logged message for a plugin warning/error, or null.
  * @param rollValue       the chance roll that let this event happen, or null.
  * @param gitCommitAbbrev short commit hash of the logging build, or "unknown".
  * @param gitDirty        whether that build had uncommitted changes.
@@ -58,7 +59,19 @@ record PhantomEvent(
         /** A player provoked a passive phantom by hitting it. */
         PROVOCATION,
         /** A provoked phantom's provocation window ran out and it went passive again. */
-        PROVOCATION_EXPIRED
+        PROVOCATION_EXPIRED,
+        /**
+         * AnarchyPhantoms logged a WARNING (see {@link PluginErrorLogHandler}).
+         * The message is in {@code causeLabel}; there's no player or location.
+         */
+        PLUGIN_WARNING,
+        /** AnarchyPhantoms logged a SEVERE error. Same shape as {@link #PLUGIN_WARNING}. */
+        PLUGIN_ERROR;
+
+        /** Whether this is a logged plugin problem rather than phantom activity. */
+        boolean isPluginProblem() {
+            return this == PLUGIN_WARNING || this == PLUGIN_ERROR;
+        }
     }
 
     static Builder builder(Type type) {

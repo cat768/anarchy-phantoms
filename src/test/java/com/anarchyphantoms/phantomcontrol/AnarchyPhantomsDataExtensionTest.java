@@ -60,6 +60,8 @@ class AnarchyPhantomsDataExtensionTest {
         assertThrows(NotReadyException.class, extension::totalPhantomsSpawned);
         assertThrows(NotReadyException.class, () -> extension.recentPhantomActivity(ALICE));
         assertThrows(NotReadyException.class, extension::serverRecentPhantomActivity);
+        assertThrows(NotReadyException.class, extension::serverRecentPluginErrors);
+        assertThrows(NotReadyException.class, extension::totalPluginErrors);
         assertDoesNotThrow(() -> extension.phantomsActiveNearby(ALICE), "The live figure doesn't need storage");
     }
 
@@ -131,6 +133,34 @@ class AnarchyPhantomsDataExtensionTest {
 
         assertEquals(1, rows.size());
         assertEquals("Provoked", rows.get(0)[1]);
+    }
+
+    @Test
+    void pluginProblemsGetTheirOwnTableAndCounts() {
+        assertFalse(extension.hasLoggedPluginProblems(), "The Plugin Errors table stays hidden until there's been one");
+
+        repository.writeBatch(List.of(
+                event(PhantomEvent.Type.SPAWN_SUCCESS, ALICE, "Alice", 1_000),
+                PhantomEvent.builder(PhantomEvent.Type.PLUGIN_WARNING).atMillis(2_000)
+                        .cause("Unknown material in allowed-surface-blocks: STONEE").build("abc1234", false),
+                PhantomEvent.builder(PhantomEvent.Type.PLUGIN_ERROR).atMillis(3_000)
+                        .cause("Something broke | IllegalStateException: boom").build("def5678", true)));
+        extension = new AnarchyPhantomsDataExtension(ready::get, new PhantomStatsTracker(null));
+
+        assertTrue(extension.hasLoggedPluginProblems());
+        assertEquals(1, extension.totalPluginWarnings());
+        assertEquals(1, extension.totalPluginErrors());
+
+        List<Object[]> problems = extension.serverRecentPluginErrors().getRows();
+        assertEquals(2, problems.size());
+        assertEquals(3_000L, problems.get(0)[0]);
+        assertEquals("Error", problems.get(0)[1]);
+        assertEquals("Something broke | IllegalStateException: boom", problems.get(0)[2]);
+        assertEquals("def5678*", problems.get(0)[3]);
+        assertEquals("Warning", problems.get(1)[1]);
+
+        List<Object[]> activity = extension.serverRecentPhantomActivity().getRows();
+        assertEquals(1, activity.size(), "Only phantom activity in the activity table");
     }
 
     private static PhantomEvent event(PhantomEvent.Type type, UUID player, String name, long at) {

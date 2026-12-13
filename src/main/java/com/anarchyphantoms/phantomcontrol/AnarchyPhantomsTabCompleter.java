@@ -17,7 +17,8 @@ import org.bukkit.command.TabCompleter;
  * {@link AnarchyPhantomsPlugin#onCommand}: it suggests the subcommands
  * first, then each subcommand's own arguments. Those include the real
  * commit hashes baked into the build for {@code git info} and
- * {@code rollback}, and the valid page range for {@code git history}.
+ * {@code rollback}, the valid page range for {@code git history}, and
+ * on/off for {@code debug} and {@code errorlog}.
  *
  * <p>All matching is a case-insensitive prefix match against what the sender
  * has typed so far. Positions that take no argument, or free text that can't
@@ -28,7 +29,7 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
 
     /** Primary subcommand names, in the order they're suggested. */
     static final List<String> SUBCOMMANDS = List.of(
-            "help", "ver", "git", "plan", "reload", "debug", "update", "rollback");
+            "help", "ver", "git", "plan", "reload", "debug", "errorlog", "update", "rollback");
 
     /**
      * Aliases accepted by {@link AnarchyPhantomsPlugin#onCommand} but not
@@ -39,7 +40,7 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
     private static final List<String> SUBCOMMAND_ALIASES = List.of("version");
 
     private static final List<String> GIT_SUBCOMMANDS = List.of("info", "history");
-    private static final List<String> DEBUG_STATES = List.of("on", "off");
+    private static final List<String> TOGGLE_STATES = List.of("on", "off");
 
     private final AnarchyPhantomsPlugin plugin;
 
@@ -67,7 +68,13 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
 
         switch (sub) {
             case "debug":
-                return args.length == 2 ? suggestDebugStates(args[1]) : Collections.emptyList();
+                return args.length == 2
+                        ? suggestToggle(plugin.getSettings().isDebugEnabled(), args[1])
+                        : Collections.emptyList();
+            case "errorlog":
+                return args.length == 2
+                        ? suggestToggle(plugin.getSettings().isPlanErrorLoggingEnabled(), args[1])
+                        : Collections.emptyList();
             case "rollback":
                 return args.length == 2 ? suggestRollbackHashes(args[1]) : Collections.emptyList();
             case "git":
@@ -96,13 +103,12 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
     }
 
     /**
-     * Puts the state that would actually change something first, e.g. "off"
-     * before "on" while debug is already on.
+     * "on"/"off" for {@code debug} and {@code errorlog}, putting the state
+     * that would actually change something first, e.g. "off" before "on"
+     * while it's already on.
      */
-    private List<String> suggestDebugStates(String typed) {
-        List<String> ordered = plugin.getSettings().isDebugEnabled()
-                ? List.of("off", "on")
-                : DEBUG_STATES;
+    private static List<String> suggestToggle(boolean currentlyOn, String typed) {
+        List<String> ordered = currentlyOn ? List.of("off", "on") : TOGGLE_STATES;
         return matchPrefix(ordered, typed);
     }
 

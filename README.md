@@ -56,7 +56,7 @@ The built jar will be in `target/anarchy-phantoms-<version>.jar`.
 mvn test
 ```
 
-A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (97 tests across 13 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
+A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (122 tests across 15 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
 
 - **Spawn gating** (`PhantomSpawnListenerTest`) — overworld spawns vetoed, End spawns allowed only above a valid surface, void/no-surface spawns vetoed, spawn eggs/commands left ungoverned, non-phantom entities ignored.
 - **Passive-until-attacked behavior** (`PhantomBehaviorListenerTest`) — unprovoked phantoms can't target players, provoked ones can, non-player damage doesn't provoke, provocation is per-entity.
@@ -68,7 +68,8 @@ A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (97 tests
 - **Active End spawning** (`PhantomEndSpawnerTest`) — spawns occur/don't occur per `spawn-chance` and `end-spawning.enabled`, the per-player cap is respected, spawning stops once a player leaves The End.
 - **Plan storage** (`PlanStatsRepositoryTest`) — the plugin's real SQL against a real SQLite database: schema creation, restarts that make Plan log no errors, upgrading the previous event-log table in place, batches updating log and totals atomically (and leaving nothing behind on failure), separate stats per server, retention, and Plan's remove/clear commands.
 - **Plan panel** (`AnarchyPhantomsDataExtensionTest`) — passes Plan's own registration validation, keeps Plan's previous values while storage isn't ready, and shows the right numbers, names, dates and build hashes.
-- **Plan lifecycle** (`PlanHookTest`) — end to end in a mock server: startup, logging, surviving `/plan reload`, Plan's player removal, and writing buffered events on shutdown.
+- **Plan lifecycle** (`PlanHookTest`) — end to end in a mock server: startup, logging, surviving `/plan reload`, Plan's player removal, writing buffered events on shutdown, and the plugin's own warnings (including the outage that delayed them) reaching the database.
+- **Error logging** (`PluginErrorLogHandlerTest`) — warnings/errors become events and INFO doesn't, exception summaries, class loggers captured once, the on/off switch, the per-minute cap, no recursion, startup buffering, detaching on disable, and `/ap errorlog` saving to `config.yml` (keeping its comments, and adding the key to an older file).
 - **Event pipeline** (`PhantomStatsTrackerTest`, `PhantomEventWriterTest`) — each gameplay event carries the right data, a broken database can never break gameplay, and failed writes are retried without duplicates within a bounded buffer.
 
 The Plan tests use `FakePlanDatabase`, a stand-in for Plan's Query API over real SQLite that reproduces how Plan actually behaves (async single-thread writes, failures that are logged but not reported back, no rollback on callback errors), so the plugin's handling of those cases is exercised.
@@ -159,6 +160,8 @@ plan-integration:
   enabled: true
   # Days of detailed events to keep; lifetime totals are always kept. 0 = forever.
   event-retention-days: 30
+  # Also log AnarchyPhantoms' own warnings/errors to Plan. Toggle with /ap errorlog.
+  log-errors: true
 ```
 
 ## Commands & permissions
@@ -175,10 +178,11 @@ All subcommands work under either `/anarchyphantoms` or its shorter alias `/ap`.
 | `/ap plan` | Shows whether phantom stats are being logged to Plan Player Analytics: connection state, events written/waiting/dropped this session, events stored, the last error if any, and retention. | `anarchyphantoms.admin` | op |
 | `/ap reload` | Reloads `config.yml` without a server restart. Note: a live `/ap debug` runtime override (if set) is *not* cleared by this — see below. | `anarchyphantoms.admin` | op |
 | `/ap debug <on\|off>` | Toggles debug logging at runtime, overriding `debug.enabled` in `config.yml` until the next restart or another `/ap debug` call. Running it with no `on`/`off` argument reports the current state. See [Debug output](#debug-output) below for what this reports and to whom. | `anarchyphantoms.admin` | op |
+| `/ap errorlog <on\|off>` | Turns logging AnarchyPhantoms' own warnings and errors to Plan on or off (see [Logged warnings and errors](#logged-warnings-and-errors)). Unlike `/ap debug`, this is a setting: it's written to `plan-integration.log-errors` in `config.yml`, so it survives `/ap reload` and restarts. Running it with no argument reports the current state and how many were recorded this session. | `anarchyphantoms.admin` | op |
 | `/ap update` | Fetches the latest CI-validated build (the `latest` GitHub release), verifies its SHA-256 checksum, and stages it into `plugins/update/`. Applied on the **next server restart**, not live. | `anarchyphantoms.admin` | op |
 | `/ap rollback <hash>` | Fetches the CI-validated build for a specific commit (the `git-<hash>` GitHub release), verifies its SHA-256 checksum, and stages it the same way. Fails cleanly if that hash never passed CI (no matching release exists) or if the checksum can't be verified. | `anarchyphantoms.admin` | op |
 
-Every subcommand and argument tab-completes for admins: subcommand names, `info`/`history` under `git`, `on`/`off` for `debug` (whichever would change the current state is listed first), valid page numbers for `git history`, and the commit hashes baked into the running build for `git info` and `rollback` (which leaves out the build you're already on). Non-admins get no suggestions.
+Every subcommand and argument tab-completes for admins: subcommand names, `info`/`history` under `git`, `on`/`off` for `debug` and `errorlog` (whichever would change the current state is listed first), valid page numbers for `git history`, and the commit hashes baked into the running build for `git info` and `rollback` (which leaves out the build you're already on). Non-admins get no suggestions.
 
 Both commands do two independent checks before staging anything: **(1)** a release must exist for the requested tag — CI only publishes a `git-<sha>` release after every smoke-test matrix leg passes, so an invalid or never-tested hash simply 404s; **(2)** the downloaded jar's SHA-256 must match the `.sha256` digest CI published in that same release — this is the actual integrity check on the bytes, and is what protects against a corrupted download, a truncated transfer, or a release whose asset was swapped/edited after the fact. A release with a jar but no matching digest asset, or a digest that doesn't match, is rejected the same way as a 404: nothing is staged, and the reason is reported to the admin.
 
@@ -224,14 +228,30 @@ On the server page:
 | End-Spawner Success Rate | Share of spawns that weren't vetoed (hidden until the spawner has tried) |
 | Location Pick Miss Rate | Share of attempts that found nowhere to spawn; if it's high, check `allowed-surface-blocks` for your map |
 | Recent phantom activity | The server's last 50 events, with the player involved |
+| Plugin Warnings Logged / Plugin Errors Logged | Lifetime counts of warnings and errors AnarchyPhantoms has written to the server log |
+| Plugin errors table | The last 25 of those: when, level, message, and the build that logged it (hidden until there's been one) |
 
 Each event's **Details** show the surface block, the chance roll that let it happen, and the **build** (git commit) of AnarchyPhantoms that logged it, with `*` if that build had uncommitted changes. Look a build up with `/ap git info <hash>`.
+
+### Logged warnings and errors
+
+On top of phantom activity, every **WARNING or SEVERE line AnarchyPhantoms writes to the server log** is stored the same way, as `PLUGIN_WARNING` / `PLUGIN_ERROR` rows in `ap_phantom_events`: with the time, the message (plus the exception type, message, root cause and the line in AnarchyPhantoms' code, if one was thrown), and the build hash. They're counted in the server totals and listed in their own table in the panel, so they never push phantom activity out of the recent-activity table. Examples: an unknown material in `allowed-surface-blocks`, a failed `/ap update`, or Plan's database being briefly unreachable (that warning is buffered like any event and written once the database is back).
+
+- It's **on by default**. Turn it off with `/ap errorlog off` (saved to `config.yml`), or set `plan-integration.log-errors: false`. Either takes effect immediately; the console output is unchanged either way.
+- Warnings from startup (config problems, missing build info) are captured too: they're held until the Plan connection is set up, then stored with their original time.
+- At most 30 are stored per minute, so a warning that repeats every tick can't flood the database; `/ap errorlog` shows how many were skipped.
+- Only lines AnarchyPhantoms logs itself are captured. An exception the server reports on the plugin's behalf (e.g. "Could not pass event ... to AnarchyPhantoms") goes to the server's own logger and isn't included.
+
+```sql
+SELECT at_millis, event_type, cause_label, git_commit FROM ap_phantom_events
+WHERE event_type IN ('PLUGIN_WARNING', 'PLUGIN_ERROR') ORDER BY at_millis DESC;
+```
 
 ### How it's stored
 
 Three tables inside Plan's database:
 
-- `ap_phantom_events` holds one row per event (spawn, veto, location miss, provocation, calm-down) and feeds the recent-activity tables. Events older than `plan-integration.event-retention-days` (default 30) are removed automatically.
+- `ap_phantom_events` holds one row per event (spawn, veto, location miss, provocation, calm-down, plugin warning/error) and feeds the recent-activity tables. Events older than `plan-integration.event-retention-days` (default 30) are removed automatically.
 - `ap_phantom_player_totals` and `ap_phantom_totals` hold lifetime totals per player and per server. They're updated in the same transaction as the events they count, so they always agree with the log, and they're kept when old events are removed.
 
 Every row records Plan's server UUID, so servers on a network sharing one MySQL database keep separate stats, just like Plan's own per-server data.
@@ -293,6 +313,7 @@ src/main/java/com/anarchyphantoms/phantomcontrol/
 ├── PhantomStatsTracker.java        # Turns gameplay activity into PhantomEvents (never blocks or throws); live "active nearby" count
 ├── PhantomEvent.java               # One logged phantom event (type, player, location, roll, build)
 ├── PhantomEventWriter.java         # Write-behind buffer: batches events to storage, retries failures, bounded memory
+├── PluginErrorLogHandler.java      # Turns the plugin's own WARNING/SEVERE log lines into events (/ap errorlog)
 ├── PlanHook.java                   # Plan integration lifecycle: detection, setup, flushing, retention, /plan reload, /ap plan
 ├── PlanStatsRepository.java        # Tables in Plan's own database (via its Query API): schema/migration, batched writes, reads
 ├── AnarchyPhantomsDataExtension.java # The AnarchyPhantoms section of Plan's web panel

@@ -148,6 +148,9 @@ class PlanHookTest extends PluginTestBase {
 
     @Test
     void eventsWaitUntilPlanCanTakeThem() throws Exception {
+        // Keeps the "waiting" count to the one phantom event: the setup
+        // failure warning would otherwise be waiting too (see the next test).
+        plugin.getSettings().setPlanErrorLoggingEnabled(false);
         // Plan is enabled but hasn't been assigned a server UUID yet, so
         // storage setup can't finish.
         setHolder(QueryService.class, database.newService(null));
@@ -166,9 +169,44 @@ class PlanHookTest extends PluginTestBase {
         awaitTrue(() -> storedEvents() == 1, "the waiting event to be written");
     }
 
+    @Test
+    void thePluginsOwnWarningsAreStoredIncludingTheOutageThatDelayedThem() throws Exception {
+        // Storage setup fails at first, which logs a warning; that warning
+        // waits in the buffer like any other event.
+        setHolder(QueryService.class, database.newService(null));
+        hook = new PlanHook(plugin, plugin.getStatsTracker());
+        hook.enable();
+        awaitTrue(() -> statusContains("Storage setup failed"), "the failed setup");
+
+        setHolder(QueryService.class, database.newService(SERVER));
+        planEnableListeners.forEach(listener -> listener.accept(true));
+        awaitTrue(() -> storedProblems("PLUGIN_WARNING", "Plan event storage setup failed%") == 1,
+                "the setup-failure warning to be written once Plan was back");
+
+        plugin.getLogger().log(java.util.logging.Level.SEVERE, "Test failure", new IllegalStateException("boom"));
+        awaitTrue(() -> storedProblems("PLUGIN_ERROR", "Test failure | IllegalStateException: boom%") == 1,
+                "a logged error to be written");
+
+        String build = plugin.getBuildInfo().getCommitAbbrev();
+        assertEquals(2, database.count("SELECT COUNT(*) FROM " + PlanStatsRepository.EVENTS
+                + " WHERE event_type LIKE 'PLUGIN_%' AND git_commit = ? AND uuid IS NULL", build));
+        assertEquals(1, database.count("SELECT plugin_errors FROM " + PlanStatsRepository.SERVER_TOTALS));
+        assertEquals(1, database.count("SELECT plugin_warnings FROM " + PlanStatsRepository.SERVER_TOTALS));
+    }
+
+    /** Phantom activity rows only, so a plugin warning logged along the way doesn't change the count. */
     private long storedEvents() {
         try {
-            return database.count("SELECT COUNT(*) FROM " + PlanStatsRepository.EVENTS);
+            return database.count("SELECT COUNT(*) FROM " + PlanStatsRepository.EVENTS + " WHERE event_type NOT LIKE 'PLUGIN_%'");
+        } catch (Exception tableNotThereYet) {
+            return -1;
+        }
+    }
+
+    private long storedProblems(String type, String messagePattern) {
+        try {
+            return database.count("SELECT COUNT(*) FROM " + PlanStatsRepository.EVENTS
+                    + " WHERE event_type = ? AND cause_label LIKE ?", type, messagePattern);
         } catch (Exception tableNotThereYet) {
             return -1;
         }

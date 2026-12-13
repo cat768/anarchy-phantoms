@@ -47,6 +47,9 @@ import java.util.function.Supplier;
  *       attempts yet, are hidden (via conditions) rather than shown as
  *       "Never" or a meaningless 100%.</li>
  *   <li>Tables show player names and use Plan's date column format.</li>
+ *   <li>The plugin's own logged warnings/errors get their own server table
+ *       (hidden until there's been one), so they never push phantom activity
+ *       out of the recent-activity table.</li>
  * </ul>
  *
  * <p>Plan stores each provider's values under its method name. Methods from
@@ -338,6 +341,60 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
         return serverTotals().calmedDown();
     }
 
+    @NumberProvider(
+            text = "Plugin Warnings Logged",
+            description = "Warnings AnarchyPhantoms has written to the server log (stored while plan-integration.log-errors is on)",
+            iconName = "triangle-exclamation",
+            iconColor = Color.AMBER,
+            priority = 20
+    )
+    public long totalPluginWarnings() {
+        return serverTotals().pluginWarnings();
+    }
+
+    @NumberProvider(
+            text = "Plugin Errors Logged",
+            description = "Severe errors AnarchyPhantoms has written to the server log (stored while plan-integration.log-errors is on)",
+            iconName = "circle-exclamation",
+            iconColor = Color.RED,
+            priority = 15
+    )
+    public long totalPluginErrors() {
+        return serverTotals().pluginErrors();
+    }
+
+    /** Hidden condition: the Plugin Errors table only appears once something has been logged. */
+    @BooleanProvider(
+            text = "Has Logged Plugin Problems",
+            conditionName = "hasLoggedPluginProblems",
+            hidden = true
+    )
+    public boolean hasLoggedPluginProblems() {
+        PlanStatsRepository.ServerTotals totals = serverTotals();
+        return totals.pluginWarnings() + totals.pluginErrors() > 0;
+    }
+
+    /**
+     * The plugin's own recent warnings and errors, each with the build that
+     * logged it (look it up with /ap git info &lt;hash&gt;).
+     */
+    @TableProvider(tableColor = Color.RED)
+    @Conditional("hasLoggedPluginProblems")
+    public Table serverRecentPluginErrors() {
+        Table.Factory table = Table.builder()
+                .columnOne("When", Icon.called("clock").of(Family.SOLID).build())
+                .columnOneFormat(TableColumnFormat.DATE_SECOND)
+                .columnTwo("Level", Icon.called("triangle-exclamation").of(Family.SOLID).build())
+                .columnThree("Message", Icon.called("message").of(Family.SOLID).build())
+                .columnFour("Build", Icon.called("code-commit").of(Family.SOLID).build());
+
+        for (PhantomEvent event : ready().loadRecentPluginProblems(PlanStatsRepository.PLUGIN_PROBLEM_TIMELINE_LIMIT)) {
+            table.addRow(event.atMillis(), eventLabel(event.type()),
+                    event.causeLabel() != null ? event.causeLabel() : "-", formatBuild(event));
+        }
+        return table.build();
+    }
+
     /** Server tables get 5 columns, so this one adds who was involved. */
     @TableProvider(tableColor = Color.LIGHT_BLUE)
     public Table serverRecentPhantomActivity() {
@@ -412,6 +469,8 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
             case LOCATION_PICK_MISS -> "No spawn spot";
             case PROVOCATION -> "Provoked";
             case PROVOCATION_EXPIRED -> "Calmed down";
+            case PLUGIN_WARNING -> "Warning";
+            case PLUGIN_ERROR -> "Error";
         };
     }
 
@@ -437,11 +496,14 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
         if (event.rollValue() != null) {
             details.append("roll ").append(String.format(Locale.ROOT, "%.3f", event.rollValue())).append(" | ");
         }
-        details.append("build ").append(event.gitCommitAbbrev() != null ? event.gitCommitAbbrev() : "unknown");
-        if (event.gitDirty()) {
-            details.append('*');
-        }
+        details.append("build ").append(formatBuild(event));
         return details.toString();
+    }
+
+    /** "a1b2c3d", with "*" if that build had uncommitted changes. */
+    static String formatBuild(PhantomEvent event) {
+        String hash = event.gitCommitAbbrev() != null ? event.gitCommitAbbrev() : "unknown";
+        return event.gitDirty() ? hash + "*" : hash;
     }
 
     /**

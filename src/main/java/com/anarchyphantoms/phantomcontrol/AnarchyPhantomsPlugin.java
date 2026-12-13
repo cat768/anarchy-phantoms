@@ -1,5 +1,7 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.logging.Level;
@@ -11,6 +13,8 @@ import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -34,9 +38,18 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
     private PluginUpdater pluginUpdater;
     /** Non-null only while the Plan integration is running. Typed as PlanHook, which is only loaded if Plan is installed. */
     private PlanHook planHook;
+    /** Records this plugin's warnings/errors as events; attached from onEnable to onDisable. */
+    private PluginErrorLogHandler errorLogHandler;
 
     @Override
     public void onEnable() {
+        // First, so warnings from the rest of startup (config, build info)
+        // are captured too. It holds them until start() below; the settings
+        // check is deferred until then because settings don't exist yet.
+        this.errorLogHandler = new PluginErrorLogHandler(
+                () -> settings == null || settings.isPlanErrorLoggingEnabled());
+        errorLogHandler.install(getLogger());
+
         saveDefaultConfig();
 
         // buildInfo comes first: the startup banner shows the build's commit,
@@ -78,6 +91,9 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         }
 
         startPlanIntegration();
+        // After the Plan hook (if any) has connected the tracker to storage,
+        // so buffered startup warnings have somewhere to go.
+        errorLogHandler.start(statsTracker);
 
         getLogger().info("AnarchyPhantoms phantom control enabled: End-only spawns, endstone/chorus surface required, passive until attacked.");
     }
@@ -87,6 +103,12 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         if (planHook != null) {
             planHook.shutdown();
             planHook = null;
+        }
+        if (errorLogHandler != null) {
+            // Loggers can outlive this plugin instance (/reload, Plugman), so
+            // never leave our handler attached to them.
+            errorLogHandler.uninstall();
+            errorLogHandler = null;
         }
         getLogger().info("AnarchyPhantoms phantom control disabled.");
     }
@@ -200,6 +222,10 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
                 }
                 return true;
             }
+            if (args[0].equalsIgnoreCase("errorlog")) {
+                handleErrorLogCommand(sender, args);
+                return true;
+            }
             sender.sendMessage("[AnarchyPhantoms] Unknown subcommand '" + args[0] + "'. Run /" + label + " help for a list of commands.");
             return true;
         }
@@ -217,6 +243,7 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         sender.sendMessage("  /" + label + " plan - Shows whether phantom stats are being logged to Plan Player Analytics.");
         sender.sendMessage("  /" + label + " reload - Reloads config.yml without a restart.");
         sender.sendMessage("  /" + label + " debug <on|off> - Toggles debug logging at runtime.");
+        sender.sendMessage("  /" + label + " errorlog <on|off> - Turns logging this plugin's warnings/errors to Plan on or off (saved to config.yml).");
         sender.sendMessage("  /" + label + " update - Stages the latest CI-validated build. Requires a restart to apply.");
         sender.sendMessage("  /" + label + " rollback <hash> - Stages a specific past CI-validated build. Requires a restart to apply.");
         if (sender.hasPermission(PhantomDebugNotifier.DEBUG_VIEW_PERMISSION)) {
@@ -247,7 +274,91 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             for (String line : lines) {
                 sender.sendMessage("  " + line);
             }
+            sender.sendMessage("  " + errorLogStatus());
         });
+    }
+
+    /**
+     * "/ap errorlog [on|off]". Unlike /ap debug (a temporary runtime
+     * override), this is a setting: the new value is written to config.yml,
+     * so it survives /ap reload and restarts.
+     */
+    private void handleErrorLogCommand(CommandSender sender, String[] args) {
+        if (args.length < 2) {
+            sender.sendMessage("[AnarchyPhantoms] " + errorLogStatus());
+            if (planHook == null) {
+                sender.sendMessage("[AnarchyPhantoms] (The Plan integration isn't running, so nothing is being stored either way. See /ap plan.)");
+            }
+            sender.sendMessage("[AnarchyPhantoms] Usage: /anarchyphantoms errorlog <on|off>");
+            return;
+        }
+        boolean enable;
+        if (args[1].equalsIgnoreCase("on")) {
+            enable = true;
+        } else if (args[1].equalsIgnoreCase("off")) {
+            enable = false;
+        } else {
+            sender.sendMessage("[AnarchyPhantoms] Usage: /anarchyphantoms errorlog <on|off>");
+            return;
+        }
+        String what = "Logging AnarchyPhantoms warnings and errors to Plan";
+        if (settings.isPlanErrorLoggingEnabled() == enable) {
+            sender.sendMessage("[AnarchyPhantoms] " + what + " is already " + (enable ? "on" : "off") + ".");
+            return;
+        }
+
+        settings.setPlanErrorLoggingEnabled(enable);
+        getConfig().set(PluginSettings.PLAN_LOG_ERRORS_PATH, enable);
+        boolean saved = saveConfigValue(PluginSettings.PLAN_LOG_ERRORS_PATH, enable, List.of(
+                "Also log AnarchyPhantoms' own warnings and errors to Plan (they show",
+                "in the panel's Plugin Errors table). Toggle with /ap errorlog <on|off>."));
+        sender.sendMessage("[AnarchyPhantoms] " + what + " is now " + (enable ? "ON" : "OFF") + "."
+                + (saved ? " Saved to config.yml."
+                        : " Could not save config.yml (see console), so this lasts until the next restart or /ap reload."));
+    }
+
+    /** One status line, shared by /ap errorlog and /ap plan. */
+    private String errorLogStatus() {
+        StringBuilder line = new StringBuilder("Error logging (warnings/errors to Plan): ")
+                .append(settings.isPlanErrorLoggingEnabled() ? "ON" : "OFF");
+        PluginErrorLogHandler handler = errorLogHandler;
+        if (handler != null) {
+            line.append(" - ").append(handler.recordedCount()).append(" recorded this session");
+            if (handler.suppressedCount() > 0) {
+                line.append(", ").append(handler.suppressedCount()).append(" skipped (over ")
+                        .append(PluginErrorLogHandler.MAX_EVENTS_PER_MINUTE).append("/minute)");
+            }
+        }
+        return line.toString();
+    }
+
+    /**
+     * Writes one value into config.yml on disk without applying anything
+     * else from it: the file is re-read first, so hand edits that haven't been
+     * /ap reload-ed yet are kept as they are, not overwritten with the
+     * in-memory copy. If the file can't be parsed it's left untouched.
+     *
+     * @param commentsIfNew comment lines to put above the key if the file didn't have it yet
+     *                      (a config.yml from before the key existed)
+     */
+    private boolean saveConfigValue(String path, Object value, List<String> commentsIfNew) {
+        File file = new File(getDataFolder(), "config.yml");
+        YamlConfiguration onDisk = new YamlConfiguration();
+        try {
+            if (file.exists()) {
+                onDisk.load(file);
+            }
+            boolean isNew = !onDisk.contains(path, true);
+            onDisk.set(path, value);
+            if (isNew) {
+                onDisk.setComments(path, commentsIfNew);
+            }
+            onDisk.save(file);
+            return true;
+        } catch (IOException | InvalidConfigurationException | RuntimeException failure) {
+            getLogger().log(Level.WARNING, "Could not save " + path + " to config.yml", failure);
+            return false;
+        }
     }
 
     /**

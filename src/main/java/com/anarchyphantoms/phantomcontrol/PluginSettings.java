@@ -13,6 +13,9 @@ import java.util.logging.Logger;
  */
 public final class PluginSettings {
 
+    /** config.yml key for {@link #isPlanErrorLoggingEnabled()}; also written by /ap errorlog. */
+    static final String PLAN_LOG_ERRORS_PATH = "plan-integration.log-errors";
+
     private final AnarchyPhantomsPlugin plugin;
 
     private boolean blockOverworldSpawns;
@@ -31,6 +34,7 @@ public final class PluginSettings {
     private boolean debugEnabled;
     private boolean planIntegrationEnabled;
     private int planEventRetentionDays;
+    private volatile boolean planErrorLoggingEnabled;
 
     // Runtime-only override for debug mode, set via /ap debug [on|off].
     // Null means "no runtime override, fall back to config.yml's value."
@@ -81,6 +85,7 @@ public final class PluginSettings {
         this.planIntegrationEnabled = config.getBoolean("plan-integration.enabled", true);
         // 0 (or less) keeps the event log forever; lifetime totals are kept either way.
         this.planEventRetentionDays = Math.max(0, config.getInt("plan-integration.event-retention-days", 30));
+        this.planErrorLoggingEnabled = config.getBoolean(PLAN_LOG_ERRORS_PATH, true);
 
         List<String> materialNames = config.getStringList("phantoms.allowed-surface-blocks");
         EnumSet<Material> materials = EnumSet.noneOf(Material.class);
@@ -161,6 +166,23 @@ public final class PluginSettings {
     /** Days of detailed phantom events to keep in Plan's database; 0 keeps them forever. */
     public int getPlanEventRetentionDays() {
         return planEventRetentionDays;
+    }
+
+    /**
+     * Whether the plugin's own warnings and errors are logged to Plan as events
+     * (see {@link PluginErrorLogHandler}). On by default. Read on every logged
+     * warning, from any thread, so it's volatile.
+     */
+    public boolean isPlanErrorLoggingEnabled() {
+        return planErrorLoggingEnabled;
+    }
+
+    /**
+     * Applies a {@code /ap errorlog} toggle immediately. The command also
+     * writes it to config.yml, so it lasts across reloads and restarts.
+     */
+    public void setPlanErrorLoggingEnabled(boolean enabled) {
+        this.planErrorLoggingEnabled = enabled;
     }
 
     /**
