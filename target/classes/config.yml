@@ -1,5 +1,8 @@
 # AnarchyPhantoms - Phantom Control configuration
 
+# Print the phantom splash in the console when the plugin starts.
+startup-banner: true
+
 phantoms:
   # If true, phantoms can never spawn in the overworld (NORMAL environment).
   block-overworld-spawns: true
@@ -32,6 +35,22 @@ phantoms:
   # Set to -1 to make provocation permanent for that phantom's lifetime.
   provoked-duration-ticks: 6000
 
+  # Multiplier applied to a provoked phantom's attack damage while it stays
+  # provoked (removed again when it calms down). 1.0 = vanilla damage. A
+  # size-0 phantom (every phantom this plugin spawns) has a base of 2, so the
+  # default 3.0 makes each bite 6 before difficulty scaling and armor.
+  provoked-damage-multiplier: 3.0
+
+  # Provoked phantoms always go back after their attacker after each swoop
+  # (vanilla drops the target and, on Paper, won't pick a non-insomniac
+  # player back up). On top of that, if true:
+  #  - a provoked phantom bites its attacker whenever it touches them, even
+  #    if the player's own hit just cancelled its swoop,
+  #  - players' hits don't knock a provoked phantom back out of its dive,
+  #  - it's nudged toward its attacker roughly every 3/4 second.
+  # Without this, a player who keeps hitting back is almost never hit.
+  relentless-reengagement: true
+
   # Active End spawning. Vanilla has NO natural phantom spawn cycle in The
   # End at all (phantoms are Overworld-only, gated by 3 in-game sleepless
   # days). Without this section, PhantomSpawnListener's End/surface rules
@@ -56,3 +75,17 @@ phantoms:
     # Per-player cap: stop spawning more phantoms near a player once this
     # many are already within spawn-check-radius of them.
     max-phantoms-per-player: 4
+
+# Plan Player Analytics integration. Only does anything if Plan is installed;
+# AnarchyPhantoms works the same without it. When active, phantom activity is
+# stored in Plan's own database (no extra setup) and shown in Plan's web panel
+# on each player's page and the server page. Check it with /ap plan.
+plan-integration:
+  # Set to false to keep AnarchyPhantoms out of Plan entirely. Takes effect
+  # on the next server restart (not on /ap reload).
+  enabled: true
+
+  # How many days of detailed events (the "recent activity" tables) to keep.
+  # Lifetime totals (spawn counts, first/last dates) are always kept.
+  # 0 = keep every event forever.
+  event-retention-days: 30

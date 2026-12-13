@@ -1,5 +1,8 @@
 # AnarchyPhantoms - Phantom Control configuration
 
+# Print the phantom splash in the console when the plugin starts.
+startup-banner: true
+
 phantoms:
   # If true, phantoms can never spawn in the overworld (NORMAL environment).
   block-overworld-spawns: true

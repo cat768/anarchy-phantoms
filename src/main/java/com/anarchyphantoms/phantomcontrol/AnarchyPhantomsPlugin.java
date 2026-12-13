@@ -39,15 +39,17 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
     public void onEnable() {
         saveDefaultConfig();
 
+        // buildInfo comes first: the startup banner shows the build's commit,
+        // and statsTracker stamps every event it dispatches with that hash
+        // (see PhantomEvent/PhantomStatsTracker), so it needs a reference to
+        // it at construction time.
+        this.buildInfo = new BuildInfo(this);
+        printStartupBanner();
+
         this.settings = new PluginSettings(this);
         this.provocationTracker = new PhantomProvocationTracker(this);
         this.debugNotifier = new PhantomDebugNotifier(this);
         this.spawnCauseTag = new PhantomSpawnCauseTag(this);
-        // buildInfo must exist before statsTracker: every event the tracker
-        // dispatches is stamped with the current build's git commit hash
-        // (see PhantomEvent/PhantomStatsTracker), so the tracker needs a
-        // reference to it at construction time.
-        this.buildInfo = new BuildInfo(this);
         this.statsTracker = new PhantomStatsTracker(buildInfo);
         this.gitHistory = new GitHistory(this);
         this.pluginUpdater = new PluginUpdater(this);
@@ -87,6 +89,25 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             planHook = null;
         }
         getLogger().info("AnarchyPhantoms phantom control disabled.");
+    }
+
+    /**
+     * The phantom splash in the console (see {@link StartupBanner}), printed
+     * first so it heads this plugin's own startup lines. Off with
+     * {@code startup-banner: false}. Purely cosmetic, so a failure here is
+     * logged and enabling carries on.
+     */
+    private void printStartupBanner() {
+        if (!getConfig().getBoolean("startup-banner", true)) {
+            return;
+        }
+        try {
+            for (Component line : StartupBanner.lines(getPluginMeta().getVersion(), buildInfo)) {
+                getComponentLogger().info(line);
+            }
+        } catch (RuntimeException | LinkageError bannerProblem) {
+            getLogger().log(Level.WARNING, "Could not print the startup banner (cosmetic only).", bannerProblem);
+        }
     }
 
     /**
