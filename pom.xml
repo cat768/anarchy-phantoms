@@ -96,6 +96,20 @@
             <version>${mockbukkit.version}</version>
             <scope>test</scope>
         </dependency>
+
+        <!--
+          SQLite JDBC driver: lets PlanStatsRepositoryTest run the plugin's
+          real SQL (schema creation, migration, upserts, retention) against a
+          real SQLite database, the same engine Plan uses by default, through
+          a stand-in for Plan's QueryService. Plan supplies its own driver at
+          runtime; this is never bundled.
+        -->
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <version>3.47.1.0</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -179,6 +193,8 @@
                         <includeOnlyProperty>^git.branch$</includeOnlyProperty>
                         <includeOnlyProperty>^git.dirty$</includeOnlyProperty>
                     </includeOnlyProperties>
+                    <!-- 7-char short hashes are stamped on every logged database row; BuildInfo also enforces this. -->
+                    <abbrevLength>7</abbrevLength>
                     <dateFormat>yyyy-MM-dd HH:mm:ss z</dateFormat>
                     <dateFormatTimeZone>UTC</dateFormatTimeZone>
                 </configuration>

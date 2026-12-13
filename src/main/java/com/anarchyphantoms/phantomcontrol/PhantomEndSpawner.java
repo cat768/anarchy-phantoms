@@ -127,7 +127,9 @@ public final class PhantomEndSpawner implements Listener {
      */
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
-        activeTasks.remove(event.getPlayer().getUniqueId());
+        UUID id = event.getPlayer().getUniqueId();
+        activeTasks.remove(id);
+        statsTracker.clearActiveNearby(id);
     }
 
     /**
@@ -165,6 +167,9 @@ public final class PhantomEndSpawner implements Listener {
     }
 
     private void stopTaskFor(UUID id) {
+        // Out of The End means nothing is "active nearby" any more; don't
+        // let Plan keep showing the last count from inside it.
+        statsTracker.clearActiveNearby(id);
         ScheduledTask task = activeTasks.remove(id);
         if (task != null) {
             task.cancel();

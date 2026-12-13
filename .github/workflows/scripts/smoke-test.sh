@@ -259,11 +259,25 @@ EOF
   # shutdown log before the hard kill, instead of the two racing at the
   # same deadline.
   WATCH_SECS=600
+  # Log lines from PlanHook marking the end of its async storage setup.
+  PLAN_STORAGE_READY="Phantom stats are being logged to Plan's"
+  PLAN_STORAGE_FAILED="Plan event storage setup failed"
   TIMEOUT_SECS=630
   (
     for _ in $(seq 1 "$WATCH_SECS"); do
       if grep -qE '^\[[0-9:]+ INFO\]: Done \(' console.log 2>/dev/null \
          || grep -qE '\*\*\*.*could not be loaded|Error occurred while enabling|disabled due to' console.log 2>/dev/null; then
+        # PLAN_MODE=plan: AnarchyPhantoms sets up its tables in Plan's
+        # database on an async thread after enabling (Plan may still be
+        # migrating its own database on a fresh install), so give that up
+        # to 90s to report success or failure before stopping the server.
+        # The verdict below then checks which one it was.
+        if [ "$PLAN_MODE" = "plan" ]; then
+          for _ in $(seq 1 90); do
+            grep -qE "$PLAN_STORAGE_READY|$PLAN_STORAGE_FAILED" console.log 2>/dev/null && break
+            sleep 1
+          done
+        fi
         sleep 2
         echo "stop"
         break
@@ -371,6 +385,17 @@ EOF
       echo "::error::Never saw AnarchyPhantoms' PlanHook register its DataExtension with Plan — the soft-dependency integration did not engage even though Plan was installed."
       FAILED=1
       STALL_ONLY=0
+    fi
+
+    # Beyond registering the panel, the event log must actually work: its
+    # tables created in Plan's real database, through Plan's real Query API.
+    if grep -qE "$PLAN_STORAGE_FAILED" "$LOG"; then
+      echo "::error::AnarchyPhantoms could not set up its tables in Plan's database. See the stack trace in the log."
+      FAILED=1
+      STALL_ONLY=0
+    elif ! grep -qE "$PLAN_STORAGE_READY" "$LOG"; then
+      echo "::error::AnarchyPhantoms never confirmed its Plan event storage was ready (no '$PLAN_STORAGE_READY' line within 90s of startup)."
+      FAILED=1
     fi
   fi
 

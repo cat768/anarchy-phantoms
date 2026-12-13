@@ -29,6 +29,8 @@ public final class PluginSettings {
     private double spawnCheckRadius;
     private int maxPhantomsPerPlayer;
     private boolean debugEnabled;
+    private boolean planIntegrationEnabled;
+    private int planEventRetentionDays;
 
     // Runtime-only override for debug mode, set via /ap debug [on|off].
     // Null means "no runtime override, fall back to config.yml's value."
@@ -76,6 +78,9 @@ public final class PluginSettings {
         this.spawnCheckRadius = Math.max(1.0, config.getDouble("phantoms.end-spawning.spawn-check-radius", 32.0));
         this.maxPhantomsPerPlayer = Math.max(0, config.getInt("phantoms.end-spawning.max-phantoms-per-player", 4));
         this.debugEnabled = config.getBoolean("debug.enabled", false);
+        this.planIntegrationEnabled = config.getBoolean("plan-integration.enabled", true);
+        // 0 (or less) keeps the event log forever; lifetime totals are kept either way.
+        this.planEventRetentionDays = Math.max(0, config.getInt("plan-integration.event-retention-days", 30));
 
         List<String> materialNames = config.getStringList("phantoms.allowed-surface-blocks");
         EnumSet<Material> materials = EnumSet.noneOf(Material.class);
@@ -146,6 +151,16 @@ public final class PluginSettings {
 
     public int getMaxPhantomsPerPlayer() {
         return maxPhantomsPerPlayer;
+    }
+
+    /** Whether to log to Plan Player Analytics when it's installed. Read at startup only. */
+    public boolean isPlanIntegrationEnabled() {
+        return planIntegrationEnabled;
+    }
+
+    /** Days of detailed phantom events to keep in Plan's database; 0 keeps them forever. */
+    public int getPlanEventRetentionDays() {
+        return planEventRetentionDays;
     }
 
     /**

@@ -72,3 +72,17 @@ phantoms:
     # Per-player cap: stop spawning more phantoms near a player once this
     # many are already within spawn-check-radius of them.
     max-phantoms-per-player: 4
+
+# Plan Player Analytics integration. Only does anything if Plan is installed;
+# AnarchyPhantoms works the same without it. When active, phantom activity is
+# stored in Plan's own database (no extra setup) and shown in Plan's web panel
+# on each player's page and the server page. Check it with /ap plan.
+plan-integration:
+  # Set to false to keep AnarchyPhantoms out of Plan entirely. Takes effect
+  # on the next server restart (not on /ap reload).
+  enabled: true
+
+  # How many days of detailed events (the "recent activity" tables) to keep.
+  # Lifetime totals (spawn counts, first/last dates) are always kept.
+  # 0 = keep every event forever.
+  event-retention-days: 30

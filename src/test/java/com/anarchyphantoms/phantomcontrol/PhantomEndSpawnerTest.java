@@ -58,6 +58,9 @@ class PhantomEndSpawnerTest extends PluginTestBase {
         plugin.getConfig().set("phantoms.end-spawning.max-phantoms-per-player", 4);
         plugin.getSettings().reload();
 
+        PhantomStatsTrackerTest.RecordingSink events = new PhantomStatsTrackerTest.RecordingSink();
+        plugin.getStatsTracker().setPersistenceSink(events);
+
         PlayerMock player = server.addPlayer();
         movePlayerToEnd(player);
 
@@ -72,12 +75,14 @@ class PhantomEndSpawnerTest extends PluginTestBase {
                         + "after a full check interval - got " + phantomCount);
 
         // A real spawn through the actual event pipeline (not a direct unit
-        // call - see PhantomStatsTrackerTest for that) must also be visible
-        // through PhantomStatsTracker, proving PhantomEndSpawner is actually
-        // wired to record it and not just producing the entity itself.
-        long recordedSpawns = plugin.getStatsTracker().getPhantomsSpawnedNear(player.getUniqueId());
+        // call - see PhantomStatsTrackerTest for that) must also be logged,
+        // proving PhantomEndSpawner is wired to report it and not just
+        // producing the entity itself.
+        long recordedSpawns = events.events.stream()
+                .filter(e -> e.type() == PhantomEvent.Type.SPAWN_SUCCESS && player.getUniqueId().equals(e.playerId()))
+                .count();
         assertTrue(recordedSpawns >= 1,
-                "PhantomStatsTracker must record at least one spawn attributed to the player once a phantom has actually spawned - got "
+                "A spawn attributed to the player must be logged once a phantom has actually spawned - got "
                         + recordedSpawns);
     }
 
@@ -85,6 +90,8 @@ class PhantomEndSpawnerTest extends PluginTestBase {
     void spawnChanceOfZeroNeverSpawnsAPhantom() {
         plugin.getConfig().set("phantoms.end-spawning.spawn-chance", 0.0);
         plugin.getSettings().reload();
+        PhantomStatsTrackerTest.RecordingSink events = new PhantomStatsTrackerTest.RecordingSink();
+        plugin.getStatsTracker().setPersistenceSink(events);
 
         PlayerMock player = server.addPlayer();
         movePlayerToEnd(player);
@@ -93,8 +100,8 @@ class PhantomEndSpawnerTest extends PluginTestBase {
 
         long phantomCount = endWorld.getEntitiesByClass(org.bukkit.entity.Phantom.class).size();
         assertEquals(0, phantomCount, "With spawn-chance forced to 0.0, no phantom should ever spawn");
-        assertEquals(0L, plugin.getStatsTracker().getPhantomsSpawnedNear(player.getUniqueId()),
-                "PhantomStatsTracker must not record any spawn when none actually happened");
+        assertTrue(events.events.stream().noneMatch(e -> e.type() == PhantomEvent.Type.SPAWN_SUCCESS),
+                "No spawn may be logged when none actually happened");
     }
 
     @Test

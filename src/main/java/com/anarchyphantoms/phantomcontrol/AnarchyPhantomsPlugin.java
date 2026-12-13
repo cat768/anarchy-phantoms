@@ -2,6 +2,7 @@ package com.anarchyphantoms.phantomcontrol;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.logging.Level;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.event.HoverEvent;
@@ -31,6 +32,8 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
     private BuildInfo buildInfo;
     private GitHistory gitHistory;
     private PluginUpdater pluginUpdater;
+    /** Non-null only while the Plan integration is running. Typed as PlanHook, which is only loaded if Plan is installed. */
+    private PlanHook planHook;
 
     @Override
     public void onEnable() {
@@ -72,25 +75,45 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             endSpawner.startTaskForExisting(player);
         }
 
-        // Plan is an optional soft-dependency (see plugin.yml). This must be
-        // called from a try/catch here, not just inside PlanHook, because
-        // NoClassDefFoundError is thrown by the JVM at the call site the
-        // moment it tries to load PlanHook itself if Plan's classes are
-        // referenced anywhere reachable without being isolated - guarding
-        // the construction call is what actually protects onEnable from
-        // ever failing when Plan isn't installed.
-        try {
-            new PlanHook(this, statsTracker).hookIntoPlan();
-        } catch (NoClassDefFoundError planIsNotInstalled) {
-            getLogger().info("Plan Player Analytics not found - skipping Plan integration (this is optional and not an error).");
-        }
+        startPlanIntegration();
 
         getLogger().info("AnarchyPhantoms phantom control enabled: End-only spawns, endstone/chorus surface required, passive until attacked.");
     }
 
     @Override
     public void onDisable() {
+        if (planHook != null) {
+            planHook.shutdown();
+            planHook = null;
+        }
         getLogger().info("AnarchyPhantoms phantom control disabled.");
+    }
+
+    /**
+     * Plan is an optional soft-dependency (see plugin.yml). PlanHook is only
+     * ever loaded once the Plan plugin is known to be present, so servers
+     * without Plan never load a class that references Plan's API. The catch
+     * is a last line of defence (e.g. a Plan build too old to have the API
+     * classes at all): Plan problems must never stop this plugin enabling.
+     */
+    private void startPlanIntegration() {
+        if (getServer().getPluginManager().getPlugin("Plan") == null) {
+            getLogger().info("Plan Player Analytics not found - skipping Plan integration (this is optional and not an error).");
+            return;
+        }
+        if (!settings.isPlanIntegrationEnabled()) {
+            getLogger().info("Plan integration is turned off in config.yml (plan-integration.enabled).");
+            return;
+        }
+        try {
+            PlanHook hook = new PlanHook(this, statsTracker);
+            if (hook.enable()) {
+                planHook = hook;
+            }
+        } catch (LinkageError | RuntimeException planProblem) {
+            getLogger().log(Level.WARNING,
+                    "Could not start the Plan Player Analytics integration; AnarchyPhantoms works normally without it.", planProblem);
+        }
     }
 
     @Override
@@ -113,6 +136,10 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             }
             if (args.length > 0 && args[0].equalsIgnoreCase("git")) {
                 handleGitCommand(sender, args);
+                return true;
+            }
+            if (args[0].equalsIgnoreCase("plan")) {
+                sendPlanStatus(sender);
                 return true;
             }
             if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
@@ -166,6 +193,7 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         sender.sendMessage("  /" + label + " git - Shows the current build's commit, with full message.");
         sender.sendMessage("  /" + label + " git info <hash> - Shows full detail for a specific baked-in commit.");
         sender.sendMessage("  /" + label + " git history [page] - Lists baked-in commit history, newest first.");
+        sender.sendMessage("  /" + label + " plan - Shows whether phantom stats are being logged to Plan Player Analytics.");
         sender.sendMessage("  /" + label + " reload - Reloads config.yml without a restart.");
         sender.sendMessage("  /" + label + " debug <on|off> - Toggles debug logging at runtime.");
         sender.sendMessage("  /" + label + " update - Stages the latest CI-validated build. Requires a restart to apply.");
@@ -174,6 +202,31 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             sender.sendMessage("[AnarchyPhantoms] You have '" + PhantomDebugNotifier.DEBUG_VIEW_PERMISSION
                     + "' - debug lines (spawns, aggro changes) will show in your chat while debug mode is on.");
         }
+    }
+
+    /**
+     * "/ap plan" - status of the Plan integration. The status includes a
+     * COUNT query, so it's gathered on an async thread rather than stalling
+     * the main thread on Plan's database.
+     */
+    private void sendPlanStatus(CommandSender sender) {
+        PlanHook hook = planHook;
+        if (hook == null) {
+            String reason = getServer().getPluginManager().getPlugin("Plan") == null
+                    ? "Plan Player Analytics isn't installed."
+                    : !settings.isPlanIntegrationEnabled()
+                    ? "It's turned off in config.yml (plan-integration.enabled)."
+                    : "It couldn't start; see the server log from startup.";
+            sender.sendMessage("[AnarchyPhantoms] Plan integration is not running. " + reason);
+            return;
+        }
+        getServer().getAsyncScheduler().runNow(this, task -> {
+            List<String> lines = hook.statusLines();
+            sender.sendMessage("[AnarchyPhantoms] Plan integration:");
+            for (String line : lines) {
+                sender.sendMessage("  " + line);
+            }
+        });
     }
 
     /**

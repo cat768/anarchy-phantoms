@@ -28,7 +28,7 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
 
     /** Primary subcommand names, in the order they're suggested. */
     static final List<String> SUBCOMMANDS = List.of(
-            "help", "ver", "git", "reload", "debug", "update", "rollback");
+            "help", "ver", "git", "plan", "reload", "debug", "update", "rollback");
 
     /**
      * Aliases accepted by {@link AnarchyPhantomsPlugin#onCommand} but not
@@ -73,7 +73,7 @@ final class AnarchyPhantomsTabCompleter implements TabCompleter {
             case "git":
                 return completeGit(args);
             default:
-                // help, ver/version, reload, update: they take no arguments.
+                // help, ver/version, plan, reload, update: they take no arguments.
                 return Collections.emptyList();
         }
     }

@@ -3,58 +3,38 @@ package com.anarchyphantoms.phantomcontrol;
 import java.util.UUID;
 
 /**
- * A single, immutable phantom-activity event - the atomic unit of the new
- * event-log persistence model (see {@link PlanStatsRepository}).
+ * One immutable phantom-activity event: the unit that gets logged to Plan's
+ * database (see {@link PlanStatsRepository}) and shown in the Plan panel's
+ * recent-activity tables.
  *
- * This intentionally captures everything {@link PhantomDebugNotifier} would
- * otherwise only ever print to console/chat and then discard: exact
- * location, the surface it spawned above, the cause/attribution label, and
- * (for chance-gated events) the actual roll value against the configured
- * threshold. Nothing here is derived or aggregated - aggregation happens by
- * querying many of these, not by pre-summarizing at write time - so the
- * event log stays the single source of truth and every counter/table shown
- * in Plan is reproducible from it.
+ * <p>Captures what {@link PhantomDebugNotifier} would otherwise print and
+ * discard: where it happened, the surface below it, a cause label, the chance
+ * roll that gated it, and the git commit of the build that logged it, so any
+ * row can be traced back to the exact plugin version that produced it.
  *
- * {@code gitCommitAbbrev}/{@code gitDirty} are stamped onto every single
- * event (not just once per session) at the request of the plugin author, so
- * any individual logged row can be traced back to exactly which build of
- * the plugin produced it, even if the server was restarted onto a different
- * build partway through a session.
+ * <p>Plan-free on purpose: this class is loaded whether or not Plan is
+ * installed.
  *
  * @param type            what kind of event this is.
- * @param playerId         the player this event is attributed to, or null
- *                          for events with no single attributable player -
- *                          e.g. a vetoed spawn from a vanilla/natural
- *                          CreatureSpawnEvent routed through
- *                          PhantomSpawnListener alone, which has no player
- *                          in scope at all (unlike PhantomEndSpawner's own
- *                          active spawns, which always know the player).
- * @param atMillis          wall-clock time of the event (epoch millis).
- * @param worldName         name of the world the event happened in, or null
- *                           if not applicable/unknown.
- * @param x                 block X, or null if not applicable.
- * @param y                 block Y, or null if not applicable.
- * @param z                 block Z, or null if not applicable.
- * @param surfaceMaterial   the surface material found below the event
- *                          location (e.g. "END_STONE"), or null if not
- *                          applicable/not found.
- * @param causeLabel        human-readable cause/attribution, e.g.
- *                          "End-spawner near player Notch" or
- *                          "attacked by player Notch". Null if not
- *                          applicable.
- * @param rollValue         the random roll that gated this event against its
- *                          configured chance threshold (e.g. the End-spawn
- *                          chance roll), or null for events with no
- *                          associated roll.
- * @param gitCommitAbbrev   short (7-char) commit hash of the plugin build
- *                          that produced this event, or "unknown" if build
- *                          metadata wasn't available (see BuildInfo).
- * @param gitDirty          whether the build that produced this event had
- *                          uncommitted changes in its working tree.
+ * @param playerId        the player this event belongs to, or null if no
+ *                        single player is responsible (a vetoed spawn).
+ * @param playerName      that player's name when the event was recorded, or
+ *                        null if unknown (e.g. they were offline).
+ * @param atMillis        wall-clock time of the event (epoch millis).
+ * @param worldName       world name, or null if not applicable.
+ * @param x               block X, or null if not applicable.
+ * @param y               block Y, or null if not applicable.
+ * @param z               block Z, or null if not applicable.
+ * @param surfaceMaterial surface block below a spawn (e.g. "END_STONE"), or null.
+ * @param causeLabel      human-readable cause, e.g. "attacked by player Notch", or null.
+ * @param rollValue       the chance roll that let this event happen, or null.
+ * @param gitCommitAbbrev short commit hash of the logging build, or "unknown".
+ * @param gitDirty        whether that build had uncommitted changes.
  */
 record PhantomEvent(
         Type type,
         UUID playerId,
+        String playerName,
         long atMillis,
         String worldName,
         Integer x,
@@ -67,38 +47,29 @@ record PhantomEvent(
         boolean gitDirty
 ) {
 
-    /**
-     * Every kind of event this plugin can log. Deliberately mirrors the
-     * distinct call sites already present in PhantomStatsTracker/
-     * PhantomDebugNotifier, rather than introducing new distinctions that
-     * don't correspond to anything the plugin's logic already tracks.
-     */
+    /** Every kind of event this plugin logs. Stored by name, so never rename a constant. */
     enum Type {
-        /** A phantom was actively spawned near a player by PhantomEndSpawner and survived PhantomSpawnListener's veto check. */
+        /** The End-spawner spawned a phantom near a player, and it survived the spawn checks. */
         SPAWN_SUCCESS,
-        /** PhantomEndSpawner's world.spawn() call was vetoed after the fact (surface/dimension checks, or another plugin). */
+        /** The End-spawner's world.spawn() was cancelled (surface/dimension check, or another plugin). */
         SPAWN_VETOED,
-        /** PhantomEndSpawner's pickSpawnLocation exhausted every sampled column with no allowed surface block found. */
+        /** The End-spawner found no allowed surface block in any column it sampled, so it never tried to spawn. */
         LOCATION_PICK_MISS,
-        /** A player provoked a (previously passive) phantom by attacking it. */
+        /** A player provoked a passive phantom by hitting it. */
         PROVOCATION,
-        /** A previously-provoked phantom's provocation window expired and it reverted to passive. */
+        /** A provoked phantom's provocation window ran out and it went passive again. */
         PROVOCATION_EXPIRED
     }
 
-    /**
-     * Builder-style factory for the common case of an event with full
-     * location context, to keep call sites in PhantomEndSpawner/
-     * PhantomBehaviorListener readable instead of sixteen positional
-     * constructor arguments at every call site.
-     */
     static Builder builder(Type type) {
         return new Builder(type);
     }
 
+    /** Keeps call sites readable instead of thirteen positional constructor arguments. */
     static final class Builder {
         private final Type type;
         private UUID playerId;
+        private String playerName;
         private long atMillis = System.currentTimeMillis();
         private String worldName;
         private Integer x;
@@ -112,8 +83,9 @@ record PhantomEvent(
             this.type = type;
         }
 
-        Builder player(UUID playerId) {
+        Builder player(UUID playerId, String playerName) {
             this.playerId = playerId;
+            this.playerName = playerName;
             return this;
         }
 
@@ -145,12 +117,16 @@ record PhantomEvent(
             return this;
         }
 
-        /** Stamps the currently-running build's git commit info (see BuildInfo) onto the finished event. */
+        /** Stamps the running build's commit (see BuildInfo) onto the finished event. */
         PhantomEvent build(BuildInfo buildInfo) {
+            return build(buildInfo.getCommitAbbrev(), buildInfo.isDirty());
+        }
+
+        PhantomEvent build(String gitCommitAbbrev, boolean gitDirty) {
             return new PhantomEvent(
-                    type, playerId, atMillis, worldName, x, y, z,
+                    type, playerId, playerName, atMillis, worldName, x, y, z,
                     surfaceMaterial, causeLabel, rollValue,
-                    buildInfo.getCommitAbbrev(), buildInfo.isDirty()
+                    gitCommitAbbrev, gitDirty
             );
         }
     }

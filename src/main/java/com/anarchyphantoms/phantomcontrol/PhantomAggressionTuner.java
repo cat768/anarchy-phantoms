@@ -280,11 +280,17 @@ public final class PhantomAggressionTuner {
      * boost off, drop the target, and report the transition once.
      */
     private void revertToPassive(Phantom phantom) {
+        // Read before clearProvoked() wipes it: the calm-down is logged
+        // against the player it was angry at, next to their provocation.
+        UUID provokerId = tracker.getLastAttacker(phantom);
+        Player provoker = provokerId != null ? plugin.getServer().getPlayer(provokerId) : null;
+
         tracker.clearProvoked(phantom);
         removeDamageBoost(phantom);
         phantom.setTarget(null);
         debugNotifier.becamePassive(phantom.getLocation(), "provocation window expired");
-        statsTracker.recordProvocationExpired(phantom.getLocation(), "provocation window expired");
+        statsTracker.recordProvocationExpired(phantom.getLocation(), "provocation window expired",
+                provokerId, provoker != null ? provoker.getName() : null);
     }
 
     /**

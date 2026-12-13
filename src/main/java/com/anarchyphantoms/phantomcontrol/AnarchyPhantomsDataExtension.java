@@ -2,45 +2,57 @@ package com.anarchyphantoms.phantomcontrol;
 
 import com.djrapitops.plan.extension.CallEvents;
 import com.djrapitops.plan.extension.DataExtension;
+import com.djrapitops.plan.extension.FormatType;
+import com.djrapitops.plan.extension.NotReadyException;
 import com.djrapitops.plan.extension.annotation.BooleanProvider;
+import com.djrapitops.plan.extension.annotation.Conditional;
+import com.djrapitops.plan.extension.annotation.InvalidateMethod;
 import com.djrapitops.plan.extension.annotation.NumberProvider;
 import com.djrapitops.plan.extension.annotation.PercentageProvider;
 import com.djrapitops.plan.extension.annotation.PluginInfo;
-import com.djrapitops.plan.extension.annotation.StringProvider;
 import com.djrapitops.plan.extension.annotation.TableProvider;
 import com.djrapitops.plan.extension.icon.Color;
 import com.djrapitops.plan.extension.icon.Family;
 import com.djrapitops.plan.extension.icon.Icon;
 import com.djrapitops.plan.extension.table.Table;
+import com.djrapitops.plan.extension.table.TableColumnFormat;
 
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.util.List;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
- * Supplies AnarchyPhantoms' activity stats to Plan Player Analytics, so they
- * show up in Plan's "Plugins" overview (both the server-wide page and each
- * individual player's page) without needing Plan installed to run this
- * plugin at all - see PlanHook for how/when this actually gets registered.
+ * The "AnarchyPhantoms" section of Plan's web panel, on each player's page and
+ * on the server page. Registered by {@link PlanHook}.
  *
- * Deliberately excludes every class in com.djrapitops.plan.* from anywhere
- * else in the codebase (see PlanHook's class javadoc for why).
+ * <p>Numbers come from the lifetime totals in Plan's database (see
+ * {@link PlanStatsRepository}); the recent-activity tables come from the
+ * event log. Plan calls these methods on its own background threads, so the
+ * blocking reads are fine here.
  *
- * Number/Boolean/Percentage providers below read from PhantomStatsTracker -
- * a plain in-memory aggregator fed by the plugin's existing listeners
- * (PhantomEndSpawner, PhantomBehaviorListener) at the same points they
- * already produce debug output. The @TableProvider methods (the "recent
- * activity" timelines) instead read directly from PlanStatsRepository,
- * since they need actual per-event rows - exact coordinates, cause labels,
- * git commit hashes - that the tracker's running counters never kept
- * around; only the event log itself (see PlanStatsRepository/PhantomEvent)
- * has that detail. repository is nullable: if Plan's Query API wasn't
- * available at hookIntoPlan() time (see PlanHook#setUpPersistence),
- * PlanHook still registers this extension so the counter-based stats keep
- * working, just with the timeline tables reporting "no data" instead of
- * throwing.
+ * <p><b>While storage isn't ready</b> (still starting, or Plan mid-reload),
+ * every database-backed method throws {@link NotReadyException}. Plan then
+ * skips the update and keeps showing the last values, instead of overwriting
+ * real history with zeros or empty tables.
+ *
+ * <p><b>Presentation choices:</b>
+ * <ul>
+ *   <li>Timestamps are returned as epoch millis with a date format, so Plan
+ *       shows them in each viewer's own time zone and date style.</li>
+ *   <li>Timestamps that have no value yet, and success/miss rates with no
+ *       attempts yet, are hidden (via conditions) rather than shown as
+ *       "Never" or a meaningless 100%.</li>
+ *   <li>Tables show player names and use Plan's date column format.</li>
+ * </ul>
+ *
+ * <p>Plan stores each provider's values under its method name. Methods from
+ * the previous version whose type or layout changed were renamed, and the old
+ * names are listed in {@link InvalidateMethod} so Plan deletes their stale
+ * values instead of showing them forever.
  */
 @PluginInfo(
         name = "AnarchyPhantoms",
@@ -48,61 +60,39 @@ import java.util.UUID;
         iconFamily = Family.SOLID,
         color = Color.LIGHT_BLUE
 )
+@InvalidateMethod.Multiple({
+        @InvalidateMethod("firstPhantomNearby"),
+        @InvalidateMethod("lastPhantomNearby"),
+        @InvalidateMethod("firstProvocation"),
+        @InvalidateMethod("lastProvocation"),
+        @InvalidateMethod("recentActivity"),
+        @InvalidateMethod("serverRecentActivity"),
+        @InvalidateMethod("serverRecentActivityBuild")
+})
 public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     /**
-     * Formatter for every timestamp shown by this extension, both the
-     * plain @StringProvider summary fields and the Time column in the
-     * @TableProvider timelines below. Plan's own player-page UI already
-     * timestamps events it knows about natively, but these values come from
-     * this plugin's own tracker/event log, not Plan's session data, so they
-     * need to be formatted here rather than relying on Plan to do it.
-     * UTC is used rather than the server's local zone since Plan's web UI
-     * is typically viewed by admins in arbitrary time zones and Plan itself
-     * generally reports in UTC/browser-local rather than server-local time -
-     * matching that convention avoids a display that silently disagrees
-     * with the rest of the page.
-     *
-     * The table-timestamp format is deliberately shorter than the summary
-     * one (no year, no "UTC" suffix) to help stay under the 50-character
-     * table-cell limit once combined with the other columns in a row - see
-     * this class's table-building methods below.
+     * Plan calls every provider separately, back to back, for one update.
+     * Caching the totals this briefly turns that into one database lookup
+     * per update without ever showing noticeably old numbers.
      */
-    private static final DateTimeFormatter TIMESTAMP_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("UTC"));
-    private static final DateTimeFormatter TABLE_TIMESTAMP_FORMAT =
-            DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.of("UTC"));
+    private static final long CACHE_MILLIS = 5_000L;
 
-    private final PhantomStatsTracker stats;
-    private final PlanStatsRepository repository;
+    private final Supplier<PlanStatsRepository> repository;
+    private final PhantomStatsTracker liveStats;
 
-    AnarchyPhantomsDataExtension(PhantomStatsTracker stats, PlanStatsRepository repository) {
-        this.stats = stats;
-        this.repository = repository;
-    }
-
-    /** Formats an epoch-millis timestamp for display, or "Never" if it's the tracker's 0L "no data yet" sentinel. */
-    private static String formatTimestamp(long epochMillis) {
-        if (epochMillis <= 0L) {
-            return "Never";
-        }
-        return TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(epochMillis)) + " UTC";
-    }
+    private final Map<UUID, Cached<PlanStatsRepository.PlayerTotals>> playerCache = new ConcurrentHashMap<>();
+    private volatile Cached<PlanStatsRepository.ServerTotals> serverCache;
 
     /**
-     * Player-scoped methods are cheap counter reads (no I/O, no blocking),
-     * so refreshing on join/leave/periodically all match what these numbers
-     * are meant to reflect: "how has this player interacted with phantoms
-     * over time". Server-scoped methods use the same set for the same
-     * reason - PERIODICAL keeps the server-wide totals reasonably live
-     * between restarts of Plan's own extension-registration cycle.
-     *
-     * The @TableProvider methods below DO perform blocking DB reads (via
-     * PlanStatsRepository) - this is intentional and safe specifically
-     * because Plan calls DataExtension methods from its own async/on-demand
-     * infrastructure, never from the plugin's own Bukkit main thread or any
-     * Folia region thread - see PlanStatsRepository's class javadoc.
+     * @param repository returns the storage to read from, or null while it isn't ready.
+     * @param liveStats  source of the live "phantoms active nearby" figure.
      */
+    AnarchyPhantomsDataExtension(Supplier<PlanStatsRepository> repository, PhantomStatsTracker liveStats) {
+        this.repository = repository;
+        this.liveStats = liveStats;
+    }
+
     @Override
     public CallEvents[] callExtensionMethodsOn() {
         return new CallEvents[]{
@@ -114,347 +104,361 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
         };
     }
 
-    // ---- Player-scoped stats (shown on each player's Plan page) ----
+    // ---- Player page ----
 
     @NumberProvider(
             text = "Phantoms Spawned Nearby",
-            description = "Lifetime count of phantoms actively spawned near this player by AnarchyPhantoms' End-spawner",
+            description = "Phantoms the End-spawner has spawned near this player",
             iconName = "cloud",
             iconColor = Color.LIGHT_BLUE,
             priority = 100,
             showInPlayerTable = true
     )
     public long phantomsSpawnedNearby(UUID playerUUID) {
-        return stats.getPhantomsSpawnedNear(playerUUID);
+        return playerTotals(playerUUID).spawnedNearby();
     }
 
     @NumberProvider(
             text = "Phantoms Provoked",
-            description = "How many phantoms this player has provoked (first hit only; repeat attacks on an already-hostile phantom don't count again)",
+            description = "Phantoms this player turned hostile by hitting them (first hit only)",
             iconName = "bolt",
             iconColor = Color.RED,
             priority = 90,
             showInPlayerTable = true
     )
     public long phantomsProvoked(UUID playerUUID) {
-        return stats.getProvocationsBy(playerUUID);
+        return playerTotals(playerUUID).provocations();
     }
 
     @NumberProvider(
             text = "Phantoms Active Nearby",
-            description = "Phantoms currently within AnarchyPhantoms' spawn-check radius of this player, as of the last check cycle",
+            description = "Phantoms within spawn-check range of this player at the last check (0 when not in The End)",
             iconName = "circle-nodes",
             iconColor = Color.LIGHT_BLUE,
             priority = 80
     )
     public long phantomsActiveNearby(UUID playerUUID) {
-        return stats.getActivePhantomsNear(playerUUID);
-    }
-
-    @BooleanProvider(
-            text = "Has Provoked a Phantom",
-            description = "Whether this player has ever provoked a phantom",
-            iconName = "skull",
-            iconColor = Color.RED,
-            priority = 70
-    )
-    public boolean hasProvokedAPhantom(UUID playerUUID) {
-        return stats.getProvocationsBy(playerUUID) > 0;
+        return liveStats.getActivePhantomsNear(playerUUID);
     }
 
     @NumberProvider(
             text = "End-Spawn Location Misses",
-            description = "Spawn rolls near this player that found no allowed surface block nearby (common on thin bridges or void-heavy outer End islands)",
+            description = "Spawn attempts near this player that found no allowed surface block (common on thin bridges and void-heavy islands)",
             iconName = "triangle-exclamation",
             iconColor = Color.YELLOW,
-            priority = 65,
+            priority = 75,
             showInPlayerTable = true
     )
     public long endSpawnLocationMisses(UUID playerUUID) {
-        return stats.getLocationPickMissesFor(playerUUID);
+        return playerTotals(playerUUID).locationMisses();
     }
 
-    @StringProvider(
+    /** Hidden condition: only show the "phantom nearby" dates once there is one. */
+    @BooleanProvider(
+            text = "Has Had Phantoms Nearby",
+            conditionName = "hasHadPhantomsNearby",
+            hidden = true
+    )
+    public boolean hasHadPhantomsNearby(UUID playerUUID) {
+        return playerTotals(playerUUID).spawnedNearby() > 0;
+    }
+
+    @NumberProvider(
             text = "First Phantom Nearby",
-            description = "When AnarchyPhantoms first actively spawned a phantom near this player",
+            description = "When the End-spawner first spawned a phantom near this player",
             iconName = "hourglass-start",
             iconColor = Color.LIGHT_BLUE,
-            priority = 60
+            priority = 60,
+            format = FormatType.DATE_YEAR
     )
-    public String firstPhantomNearby(UUID playerUUID) {
-        return formatTimestamp(stats.getFirstSpawnedNearbyMillis(playerUUID));
+    @Conditional("hasHadPhantomsNearby")
+    public long firstPhantomNearbyAt(UUID playerUUID) {
+        return playerTotals(playerUUID).firstSpawnedAt();
     }
 
-    @StringProvider(
+    @NumberProvider(
             text = "Last Phantom Nearby",
-            description = "When AnarchyPhantoms most recently actively spawned a phantom near this player",
+            description = "When the End-spawner most recently spawned a phantom near this player",
             iconName = "hourglass-end",
             iconColor = Color.LIGHT_BLUE,
-            priority = 50
+            priority = 55,
+            format = FormatType.DATE_YEAR
     )
-    public String lastPhantomNearby(UUID playerUUID) {
-        return formatTimestamp(stats.getLastSpawnedNearbyMillis(playerUUID));
+    @Conditional("hasHadPhantomsNearby")
+    public long lastPhantomNearbyAt(UUID playerUUID) {
+        return playerTotals(playerUUID).lastSpawnedAt();
     }
 
-    @StringProvider(
+    /** Shown (Yes/No), and also the condition for the provocation dates. */
+    @BooleanProvider(
+            text = "Has Provoked a Phantom",
+            description = "Whether this player has ever provoked a phantom",
+            conditionName = "hasProvokedAPhantom",
+            iconName = "skull",
+            iconColor = Color.RED,
+            priority = 50
+    )
+    public boolean hasProvokedAPhantom(UUID playerUUID) {
+        return playerTotals(playerUUID).provocations() > 0;
+    }
+
+    @NumberProvider(
             text = "First Provocation",
             description = "When this player first provoked a phantom",
             iconName = "hourglass-start",
             iconColor = Color.RED,
-            priority = 40
+            priority = 45,
+            format = FormatType.DATE_YEAR
     )
-    public String firstProvocation(UUID playerUUID) {
-        return formatTimestamp(stats.getFirstProvocationMillis(playerUUID));
+    @Conditional("hasProvokedAPhantom")
+    public long firstProvocationAt(UUID playerUUID) {
+        return playerTotals(playerUUID).firstProvokedAt();
     }
 
-    @StringProvider(
+    @NumberProvider(
             text = "Last Provocation",
             description = "When this player most recently provoked a phantom",
             iconName = "hourglass-end",
             iconColor = Color.RED,
-            priority = 30
+            priority = 40,
+            format = FormatType.DATE_YEAR
     )
-    public String lastProvocation(UUID playerUUID) {
-        return formatTimestamp(stats.getLastProvocationMillis(playerUUID));
+    @Conditional("hasProvokedAPhantom")
+    public long lastProvocationAt(UUID playerUUID) {
+        return playerTotals(playerUUID).lastProvokedAt();
     }
 
-    /**
-     * Per-player recent-activity timeline - the headline addition of the
-     * event-log rewrite. Every row is one real event this player was
-     * involved in (spawn, provocation, location-pick miss), newest first,
-     * with the git commit that produced it folded into the Detail column so
-     * an admin can immediately tell which build of the plugin logged a
-     * given row without leaving this table.
-     *
-     * Player tables are capped at 4 columns by Plan (see @TableProvider's
-     * own documentation) - Time / Event / Location / Detail is the
-     * information-density-maximizing split within that cap: Detail packs
-     * cause label + roll value + git commit into one cell (see
-     * {@link #buildDetailCell}) rather than needing a 5th/6th column Plan
-     * won't render.
-     *
-     * Returns an empty table (rather than throwing or omitting the
-     * provider) when {@link #repository} is null - i.e. Plan's Query API
-     * wasn't available at registration time - so the rest of this
-     * extension's stats still render normally on a Plan build old enough to
-     * lack persistence.
-     */
+    /** Player tables are limited to 4 columns by Plan. */
     @TableProvider(tableColor = Color.LIGHT_BLUE)
-    public Table recentActivity(UUID playerUUID) {
+    public Table recentPhantomActivity(UUID playerUUID) {
         Table.Factory table = Table.builder()
-                .columnOne("Time", Icon.called("clock").of(Family.SOLID).build())
+                .columnOne("When", Icon.called("clock").of(Family.SOLID).build())
+                .columnOneFormat(TableColumnFormat.DATE_SECOND)
                 .columnTwo("Event", Icon.called("wind").of(Family.SOLID).build())
-                .columnThree("Location", Icon.called("location-dot").of(Family.SOLID).build())
-                .columnFour("Detail", Icon.called("circle-info").of(Family.SOLID).build());
+                .columnThree("Where", Icon.called("location-dot").of(Family.SOLID).build())
+                .columnFour("Details", Icon.called("circle-info").of(Family.SOLID).build());
 
-        if (repository == null) {
-            return table.build();
-        }
-
-        List<PhantomEvent> events = repository.loadRecentEventsForPlayer(playerUUID);
-        for (PhantomEvent event : events) {
-            table.addRow(
-                    TABLE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(event.atMillis())),
-                    eventLabel(event.type()),
-                    formatLocation(event),
-                    buildDetailCell(event)
-            );
+        for (PhantomEvent event : ready().loadRecentEventsForPlayer(playerUUID, PlanStatsRepository.PLAYER_TIMELINE_LIMIT)) {
+            table.addRow(event.atMillis(), eventLabel(event.type()), formatLocation(event), formatDetails(event));
         }
         return table.build();
     }
 
-    // ---- Server-scoped stats (shown on Plan's server overview page) ----
+    // ---- Server page ----
 
     @NumberProvider(
-            text = "Total Phantoms Spawned",
-            description = "Lifetime count of phantoms actively spawned in The End by AnarchyPhantoms, across all players",
+            text = "Phantoms Spawned",
+            description = "Phantoms the End-spawner has spawned on this server",
             iconName = "cloud",
             iconColor = Color.LIGHT_BLUE,
             priority = 100
     )
     public long totalPhantomsSpawned() {
-        return stats.getTotalEndSpawnerSpawns();
+        return serverTotals().spawns();
     }
 
     @NumberProvider(
-            text = "Total Provocations",
-            description = "Lifetime count of phantoms provoked (turned hostile) across the whole server",
+            text = "Phantoms Provoked",
+            description = "Phantoms turned hostile by players on this server",
             iconName = "bolt",
             iconColor = Color.RED,
             priority = 90
     )
     public long totalProvocations() {
-        return stats.getTotalProvocations();
-    }
-
-    @PercentageProvider(
-            text = "End-Spawner Success Rate",
-            description = "Share of active spawn attempts that produced a live phantom instead of being vetoed after world.spawn()",
-            iconName = "chart-line",
-            iconColor = Color.LIGHT_BLUE,
-            priority = 80
-    )
-    public double endSpawnerSuccessRate() {
-        return stats.getEndSpawnerSuccessRate();
+        return serverTotals().provocations();
     }
 
     @NumberProvider(
-            text = "Total Location Pick Misses",
-            description = "Spawn attempts that found no allowed surface block in any sampled column, so never reached world.spawn() (distinct from vetoed spawns)",
+            text = "Vetoed Spawns",
+            description = "Spawn attempts that reached world.spawn() but were cancelled (surface/dimension checks or another plugin)",
+            iconName = "ban",
+            iconColor = Color.RED,
+            priority = 80
+    )
+    public long totalVetoedSpawns() {
+        return serverTotals().vetoed();
+    }
+
+    @NumberProvider(
+            text = "Location Pick Misses",
+            description = "Spawn attempts that found no allowed surface block, so never reached world.spawn()",
             iconName = "triangle-exclamation",
             iconColor = Color.YELLOW,
             priority = 75
     )
     public long totalLocationPickMisses() {
-        return stats.getTotalLocationPickMisses();
+        return serverTotals().locationMisses();
+    }
+
+    /** Hidden condition: rates are meaningless (0/0) until the spawner has tried at least once. */
+    @BooleanProvider(
+            text = "Has Spawn Attempts",
+            conditionName = "hasSpawnAttempts",
+            hidden = true
+    )
+    public boolean hasSpawnAttempts() {
+        PlanStatsRepository.ServerTotals totals = serverTotals();
+        return totals.spawns() + totals.vetoed() + totals.locationMisses() > 0;
+    }
+
+    @PercentageProvider(
+            text = "End-Spawner Success Rate",
+            description = "Share of spawns that reached world.spawn() and produced a live phantom instead of being vetoed",
+            iconName = "chart-line",
+            iconColor = Color.LIGHT_BLUE,
+            priority = 70
+    )
+    @Conditional("hasSpawnAttempts")
+    public double endSpawnerSuccessRate() {
+        PlanStatsRepository.ServerTotals totals = serverTotals();
+        return ratio(totals.spawns(), totals.spawns() + totals.vetoed());
     }
 
     @PercentageProvider(
             text = "Location Pick Miss Rate",
-            description = "Share of all End-spawner attempts that missed before reaching world.spawn(). A high rate suggests tuning allowed surface blocks or spawn spread",
+            description = "Share of spawn attempts that found nowhere to spawn. If high, check allowed-surface-blocks for this map",
             iconName = "chart-line",
             iconColor = Color.YELLOW,
-            priority = 70
+            priority = 65
     )
+    @Conditional("hasSpawnAttempts")
     public double locationPickMissRate() {
-        return stats.getLocationPickMissRate();
+        PlanStatsRepository.ServerTotals totals = serverTotals();
+        return ratio(totals.locationMisses(), totals.locationMisses() + totals.spawns() + totals.vetoed());
     }
 
     @NumberProvider(
-            text = "Total Vetoed Spawns",
-            description = "End-spawner attempts that reached world.spawn() but were rejected afterward (surface/dimension checks or another plugin)",
-            iconName = "ban",
-            iconColor = Color.RED,
-            priority = 65
+            text = "Phantoms Calmed Down",
+            description = "Provoked phantoms whose provocation window ran out, so they went passive again",
+            iconName = "dove",
+            iconColor = Color.GREEN,
+            priority = 60
     )
-    public long totalVetoedSpawns() {
-        return stats.getTotalEndSpawnerVetoedSpawns();
+    public long totalCalmedDown() {
+        return serverTotals().calmedDown();
     }
 
-    /**
-     * Server-wide recent-activity timeline - every player's events
-     * interleaved, newest first, plus unattributed events (SPAWN_VETOED has
-     * no single attributable player - see PhantomEvent's javadoc) that
-     * would otherwise never show up on any player's own table above.
-     *
-     * Server tables get one more column than player tables (5 vs 4 - see
-     * @TableProvider's documentation), spent here on a dedicated Player
-     * column, since a server-wide view is far less useful without knowing
-     * whose activity each row represents.
-     *
-     * Same null-repository fallback as {@link #recentActivity(UUID)}.
-     */
+    /** Server tables get 5 columns, so this one adds who was involved. */
     @TableProvider(tableColor = Color.LIGHT_BLUE)
-    public Table serverRecentActivity() {
+    public Table serverRecentPhantomActivity() {
         Table.Factory table = Table.builder()
-                .columnOne("Time", Icon.called("clock").of(Family.SOLID).build())
+                .columnOne("When", Icon.called("clock").of(Family.SOLID).build())
+                .columnOneFormat(TableColumnFormat.DATE_SECOND)
                 .columnTwo("Player", Icon.called("user").of(Family.SOLID).build())
                 .columnThree("Event", Icon.called("wind").of(Family.SOLID).build())
-                .columnFour("Location", Icon.called("location-dot").of(Family.SOLID).build());
-        // Git commit is reported via the separate serverRecentActivityBuild()
-        // table below rather than a 5th column here - see that method's
-        // javadoc for why.
+                .columnFour("Where", Icon.called("location-dot").of(Family.SOLID).build())
+                .columnFive("Details", Icon.called("circle-info").of(Family.SOLID).build());
 
-        if (repository == null) {
-            return table.build();
-        }
-
-        List<PhantomEvent> events = repository.loadRecentServerEvents();
-        for (PhantomEvent event : events) {
-            table.addRow(
-                    TABLE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(event.atMillis())),
-                    playerLabel(event.playerId()),
-                    eventLabel(event.type()),
-                    formatLocation(event)
-            );
+        PlanStatsRepository storage = ready();
+        Map<UUID, String> namesFromPlan = new HashMap<>();
+        for (PhantomEvent event : storage.loadRecentServerEvents(PlanStatsRepository.SERVER_TIMELINE_LIMIT)) {
+            table.addRow(event.atMillis(), playerLabel(event, storage, namesFromPlan), eventLabel(event.type()),
+                    formatLocation(event), formatDetails(event));
         }
         return table.build();
     }
 
-    /**
-     * The git commit hash behind each of the same rows shown in
-     * {@link #serverRecentActivity()}, as its own single-column table.
-     *
-     * Plan's officially documented @TableProvider usage (see
-     * https://github.com/plan-player-analytics/Plan/wiki/APIv5---DataExtension-API#tableprovider)
-     * only shows {@code columnOne}..{@code columnFour} on {@code Table.builder()},
-     * even though server tables are permitted to display up to 5 columns -
-     * the extra server column doesn't have a documented builder method to
-     * set. Rather than guess at an undocumented method name that may not
-     * exist in the Plan version this plugin compiles against (see pom.xml),
-     * the git commit is split out into this second, adjacent table -
-     * one row per event, in the same order as serverRecentActivity()'s
-     * rows - so it renders reliably using only the documented API. This is
-     * the server-wide answer to "log the git hash so I can look back and
-     * refer to the version the plugin was on when shit was logged"; the
-     * per-player table above fits the commit into its Detail column
-     * instead (see buildDetailCell), since a 4-column table has no room to
-     * spare for a dedicated column.
-     */
-    @TableProvider(tableColor = Color.LIGHT_BLUE)
-    public Table serverRecentActivityBuild() {
-        Table.Factory table = Table.builder()
-                .columnOne("Git Commit", Icon.called("code-commit").of(Family.SOLID).build());
+    // ---- Helpers ----
 
-        if (repository == null) {
-            return table.build();
+    private PlanStatsRepository ready() {
+        PlanStatsRepository storage = repository.get();
+        if (storage == null) {
+            throw new NotReadyException();
         }
-
-        for (PhantomEvent event : repository.loadRecentServerEvents()) {
-            table.addRow(event.gitCommitAbbrev() + (event.gitDirty() ? " (dirty)" : ""));
-        }
-        return table.build();
+        return storage;
     }
 
-    private static String eventLabel(PhantomEvent.Type type) {
+    private PlanStatsRepository.PlayerTotals playerTotals(UUID playerUUID) {
+        PlanStatsRepository storage = ready();
+        long now = System.currentTimeMillis();
+        Cached<PlanStatsRepository.PlayerTotals> cached = playerCache.get(playerUUID);
+        if (cached != null && cached.isFresh(now, storage)) {
+            return cached.value();
+        }
+        PlanStatsRepository.PlayerTotals totals = storage.loadPlayerTotals(playerUUID);
+        // Keep this map small: drop expired entries whenever we add one.
+        playerCache.values().removeIf(entry -> !entry.isFresh(now, storage));
+        playerCache.put(playerUUID, new Cached<>(totals, now, storage));
+        return totals;
+    }
+
+    private PlanStatsRepository.ServerTotals serverTotals() {
+        PlanStatsRepository storage = ready();
+        long now = System.currentTimeMillis();
+        Cached<PlanStatsRepository.ServerTotals> cached = serverCache;
+        if (cached != null && cached.isFresh(now, storage)) {
+            return cached.value();
+        }
+        PlanStatsRepository.ServerTotals totals = storage.loadServerTotals();
+        serverCache = new Cached<>(totals, now, storage);
+        return totals;
+    }
+
+    /** A cached value is only reused for the same repository (a Plan reload swaps it) and for CACHE_MILLIS. */
+    private record Cached<T>(T value, long loadedAt, PlanStatsRepository source) {
+        boolean isFresh(long now, PlanStatsRepository current) {
+            return source == current && now - loadedAt < CACHE_MILLIS;
+        }
+    }
+
+    private static double ratio(long part, long whole) {
+        return whole <= 0 ? 0.0 : part / (double) whole;
+    }
+
+    static String eventLabel(PhantomEvent.Type type) {
         return switch (type) {
-            case SPAWN_SUCCESS -> "Spawned";
-            case SPAWN_VETOED -> "Vetoed";
-            case LOCATION_PICK_MISS -> "Loc. Miss";
+            case SPAWN_SUCCESS -> "Spawned nearby";
+            case SPAWN_VETOED -> "Spawn vetoed";
+            case LOCATION_PICK_MISS -> "No spawn spot";
             case PROVOCATION -> "Provoked";
-            case PROVOCATION_EXPIRED -> "Calmed Down";
+            case PROVOCATION_EXPIRED -> "Calmed down";
         };
     }
 
-    /** "world @ x,y,z", or "-" if location context isn't available for this event type. */
-    private static String formatLocation(PhantomEvent event) {
+    /** "world_the_end 120, 64, -30", or "-" if the event has no location. */
+    static String formatLocation(PhantomEvent event) {
         if (event.worldName() == null || event.x() == null || event.y() == null || event.z() == null) {
             return "-";
         }
-        return event.worldName() + " @ " + event.x() + "," + event.y() + "," + event.z();
+        return event.worldName() + " " + event.x() + ", " + event.y() + ", " + event.z();
     }
 
     /**
-     * Packs cause label, roll value, and git commit into one Detail cell for
-     * the per-player table (which has no room for separate columns for
-     * each - see {@link #recentActivity(UUID)}'s javadoc). Truncated
-     * defensively to stay under Plan's 50-character-per-cell limit even if
-     * a future cause label runs long; roll value is formatted to 3 decimal
-     * places since more precision than that adds length without adding
-     * anything readable at a glance.
+     * Surface, chance roll and plugin build, e.g. "END_STONE | roll 0.042 | build a1b2c3d".
+     * The build hash ties each row to the exact plugin version that logged
+     * it ("*" means that build had uncommitted changes); look it up with
+     * /ap git info &lt;hash&gt;.
      */
-    private static String buildDetailCell(PhantomEvent event) {
-        StringBuilder detail = new StringBuilder();
+    static String formatDetails(PhantomEvent event) {
+        StringBuilder details = new StringBuilder();
+        if (event.surfaceMaterial() != null) {
+            details.append(event.surfaceMaterial()).append(" | ");
+        }
         if (event.rollValue() != null) {
-            detail.append("roll=").append(String.format("%.3f", event.rollValue())).append(' ');
+            details.append("roll ").append(String.format(Locale.ROOT, "%.3f", event.rollValue())).append(" | ");
         }
-        detail.append(event.gitCommitAbbrev());
+        details.append("build ").append(event.gitCommitAbbrev() != null ? event.gitCommitAbbrev() : "unknown");
         if (event.gitDirty()) {
-            detail.append("*");
+            details.append('*');
         }
-        String result = detail.toString();
-        return result.length() <= 50 ? result : result.substring(0, 50);
+        return details.toString();
     }
 
-    private static String playerLabel(UUID playerId) {
-        return playerId != null ? playerId.toString().substring(0, 8) : "(none)";
+    /**
+     * The name stored with the event; for events logged while the player was
+     * offline, Plan's own record of their name (looked up once per table).
+     */
+    private static String playerLabel(PhantomEvent event, PlanStatsRepository storage, Map<UUID, String> namesFromPlan) {
+        if (event.playerName() != null) {
+            return event.playerName();
+        }
+        UUID playerId = event.playerId();
+        if (playerId == null) {
+            return "-";
+        }
+        return namesFromPlan.computeIfAbsent(playerId, id -> {
+            Optional<String> name = storage.lookupPlayerName(id);
+            return name.orElse(id.toString().substring(0, 8));
+        });
     }
-
-    // Group-scoped provider (@GroupProvider, Group parameter) intentionally
-    // omitted: AnarchyPhantoms has no concept of player groupings (jobs,
-    // towns, permission tiers, etc.) to report against - a @GroupProvider
-    // only makes sense once such a grouping exists to hang it off. If the
-    // plugin ever gains one (e.g. per-region "zones"), add a method here
-    // taking a com.djrapitops.plan.extension.Group parameter rather than
-    // introducing a new provider type.
 }

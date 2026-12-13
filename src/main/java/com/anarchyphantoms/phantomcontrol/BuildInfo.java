@@ -20,6 +20,13 @@ final class BuildInfo {
 
     private static final String UNKNOWN = "unknown";
 
+    /**
+     * Length of the commit hash stamped on every database row (see
+     * {@link #toShortHash}). Fixed rather than left to git, which lengthens
+     * abbreviations once 7 characters stop being unique in a repository.
+     */
+    static final int SHORT_HASH_LENGTH = 7;
+
     /** Canonical source repository for this plugin, surfaced by "/ap ver". */
     static final String REPO_URL = "https://github.com/cat768/anarchy-phantoms/";
 
@@ -49,14 +56,30 @@ final class BuildInfo {
         }
 
         this.loaded = loadedOk;
-        this.commitAbbrev = props.getProperty("git.commit.id.abbrev", UNKNOWN);
         this.commitFull = props.getProperty("git.commit.id.full", UNKNOWN);
+        // Derived from the full hash so it's always exactly 7 characters.
+        this.commitAbbrev = toShortHash(UNKNOWN.equals(commitFull)
+                ? props.getProperty("git.commit.id.abbrev", UNKNOWN)
+                : commitFull);
         this.buildTime = props.getProperty("git.build.time", UNKNOWN);
         this.branch = props.getProperty("git.branch", UNKNOWN);
         this.dirty = Boolean.parseBoolean(props.getProperty("git.dirty", "false"));
     }
 
-    /** Short (7-char) commit hash, e.g. "34ea8b1". */
+    /**
+     * Normalizes a commit hash to the 7-character form stored with every
+     * logged row: lower-case, first 7 characters. Anything missing becomes
+     * "unknown" (conveniently also 7 characters).
+     */
+    static String toShortHash(String hash) {
+        if (hash == null || hash.isBlank()) {
+            return UNKNOWN;
+        }
+        String trimmed = hash.trim().toLowerCase(java.util.Locale.ROOT);
+        return trimmed.length() <= SHORT_HASH_LENGTH ? trimmed : trimmed.substring(0, SHORT_HASH_LENGTH);
+    }
+
+    /** Short (exactly 7-char) commit hash, e.g. "34ea8b1", or "unknown". */
     String getCommitAbbrev() {
         return commitAbbrev;
     }

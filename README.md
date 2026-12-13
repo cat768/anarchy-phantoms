@@ -56,7 +56,7 @@ The built jar will be in `target/anarchy-phantoms-<version>.jar`.
 mvn test
 ```
 
-A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (66 tests across 7 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
+A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (97 tests across 13 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
 
 - **Spawn gating** (`PhantomSpawnListenerTest`) — overworld spawns vetoed, End spawns allowed only above a valid surface, void/no-surface spawns vetoed, spawn eggs/commands left ungoverned, non-phantom entities ignored.
 - **Passive-until-attacked behavior** (`PhantomBehaviorListenerTest`) — unprovoked phantoms can't target players, provoked ones can, non-player damage doesn't provoke, provocation is per-entity.
@@ -66,6 +66,12 @@ A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (66 tests
 - **Config edge cases** (`PluginSettingsTest`) — `surface-check-depth` and `spawn-chance` clamping, unknown-material handling, debug runtime-override precedence.
 - **Command tab completion** (`AnarchyPhantomsTabCompleterTest`) — subcommand/argument suggestions and prefix filtering, real baked-in hashes and page numbers, no suggestions for non-admins, never falls back to player names.
 - **Active End spawning** (`PhantomEndSpawnerTest`) — spawns occur/don't occur per `spawn-chance` and `end-spawning.enabled`, the per-player cap is respected, spawning stops once a player leaves The End.
+- **Plan storage** (`PlanStatsRepositoryTest`) — the plugin's real SQL against a real SQLite database: schema creation, restarts that make Plan log no errors, upgrading the previous event-log table in place, batches updating log and totals atomically (and leaving nothing behind on failure), separate stats per server, retention, and Plan's remove/clear commands.
+- **Plan panel** (`AnarchyPhantomsDataExtensionTest`) — passes Plan's own registration validation, keeps Plan's previous values while storage isn't ready, and shows the right numbers, names, dates and build hashes.
+- **Plan lifecycle** (`PlanHookTest`) — end to end in a mock server: startup, logging, surviving `/plan reload`, Plan's player removal, and writing buffered events on shutdown.
+- **Event pipeline** (`PhantomStatsTrackerTest`, `PhantomEventWriterTest`) — each gameplay event carries the right data, a broken database can never break gameplay, and failed writes are retried without duplicates within a bounded buffer.
+
+The Plan tests use `FakePlanDatabase`, a stand-in for Plan's Query API over real SQLite that reproduces how Plan actually behaves (async single-thread writes, failures that are logged but not reported back, no rollback on callback errors), so the plugin's handling of those cases is exercised.
 
 This suite is wired into CI as the `unit-test` job and gates the rest of the pipeline — see [CI pipeline](#ci-pipeline).
 
@@ -145,6 +151,14 @@ phantoms:
 # players in chat). Can also be flipped at runtime — see Commands below.
 debug:
   enabled: false
+
+# Plan Player Analytics integration (only active if Plan is installed).
+# See "Plan Player Analytics integration" below.
+plan-integration:
+  # false keeps AnarchyPhantoms out of Plan entirely (takes effect on restart).
+  enabled: true
+  # Days of detailed events to keep; lifetime totals are always kept. 0 = forever.
+  event-retention-days: 30
 ```
 
 ## Commands & permissions
@@ -158,6 +172,7 @@ All subcommands work under either `/anarchyphantoms` or its shorter alias `/ap`.
 | `/ap git` | Shows the current build's commit, with its full commit message. | `anarchyphantoms.admin` | op |
 | `/ap git info <hash>` | Shows full detail for a specific baked-in commit. | `anarchyphantoms.admin` | op |
 | `/ap git history [page]` | Lists baked-in commit history, newest first, 8 per page. | `anarchyphantoms.admin` | op |
+| `/ap plan` | Shows whether phantom stats are being logged to Plan Player Analytics: connection state, events written/waiting/dropped this session, events stored, the last error if any, and retention. | `anarchyphantoms.admin` | op |
 | `/ap reload` | Reloads `config.yml` without a server restart. Note: a live `/ap debug` runtime override (if set) is *not* cleared by this — see below. | `anarchyphantoms.admin` | op |
 | `/ap debug <on\|off>` | Toggles debug logging at runtime, overriding `debug.enabled` in `config.yml` until the next restart or another `/ap debug` call. Running it with no `on`/`off` argument reports the current state. See [Debug output](#debug-output) below for what this reports and to whom. | `anarchyphantoms.admin` | op |
 | `/ap update` | Fetches the latest CI-validated build (the `latest` GitHub release), verifies its SHA-256 checksum, and stages it into `plugins/update/`. Applied on the **next server restart**, not live. | `anarchyphantoms.admin` | op |
@@ -185,36 +200,57 @@ When debug mode is on (`debug.enabled` in config, or toggled live via `/ap debug
 
 ## Plan Player Analytics integration
 
-If [Plan Player Analytics](https://github.com/plan-player-analytics/Plan) is installed on the same server, AnarchyPhantoms automatically reports activity stats to it via Plan's DataExtension API - no configuration needed. Plan is a **soft-dependency only**: AnarchyPhantoms works identically with or without it installed.
+If [Plan Player Analytics](https://github.com/plan-player-analytics/Plan) is installed, AnarchyPhantoms logs phantom activity to Plan's database and shows it in Plan's web panel (**Plugins > AnarchyPhantoms**). There's nothing to set up: it uses the database Plan already has (SQLite or MySQL/MariaDB). Plan is a **soft dependency only**, and AnarchyPhantoms works the same without it. Run `/ap plan` to check that logging is working.
 
-Reported on each player's Plan page:
-
-| Stat | Description |
-|---|---|
-| Phantoms Spawned Nearby | Lifetime count of phantoms actively spawned near this player by the End-spawner |
-| Phantoms Provoked | How many phantoms this player has provoked (first hit only) |
-| Phantoms Active Nearby | Phantoms currently within spawn-check radius, as of the last check cycle |
-| Has Provoked a Phantom | Yes/No |
-| End-Spawn Location Misses | Times a spawn roll near this player found no allowed surface block in any sampled column (common on thin bridges or void-heavy outer End islands) |
-| First / Last Phantom Nearby | UTC timestamp of this player's first and most recent End-spawner phantom |
-| First / Last Provocation | UTC timestamp of this player's first and most recent provocation |
-
-Reported on Plan's server overview page:
+On each player's page:
 
 | Stat | Description |
 |---|---|
-| Total Phantoms Spawned | Server-wide lifetime count of End-spawner spawns |
-| Total Provocations | Server-wide lifetime count of provocations |
-| End-Spawner Success Rate | Share of spawn attempts that resulted in a live phantom (vs. vetoed after `world.spawn()`, e.g. by the surface/dimension checks) |
-| Total Location Pick Misses | Server-wide count of spawn attempts that found no valid surface at all, before ever reaching `world.spawn()` - distinct from a vetoed spawn |
-| Location Pick Miss Rate | Share of all attempts that missed before reaching `world.spawn()`; a high/rising rate usually means `allowed-surface-blocks` or the spawn search needs tuning for this map's terrain |
-| Total Vetoed Spawns | Server-wide count of attempts that reached `world.spawn()` but were rejected afterward |
+| Phantoms Spawned Nearby | Phantoms the End-spawner has spawned near this player (also a column in Plan's player list) |
+| Phantoms Provoked | Phantoms this player turned hostile by hitting them, first hit only (also in the player list) |
+| End-Spawn Location Misses | Spawn attempts near this player that found no allowed surface block (common on thin bridges and void-heavy islands) |
+| Phantoms Active Nearby | Phantoms within spawn-check range at the last check; 0 when not in The End |
+| First / Last Phantom Nearby | When it first/last happened, shown in the viewer's own time zone (hidden until it has happened) |
+| Has Provoked a Phantom, First / Last Provocation | Yes/No, plus dates (dates hidden until there is one) |
+| Recent phantom activity | The player's last 25 events: when, what, where, and details |
 
-### Persistence
+On the server page:
 
-These counters live in memory by default (see `PhantomStatsTracker`) and reset on server restart. If Plan is installed **and** its Query API capability is available, `PlanHook` also wires up `PlanStatsRepository`, which mirrors every counter update into two small tables inside **Plan's own database** (SQLite or MySQL, whichever Plan is already configured with) via Plan's Query API - no second set of DB credentials, no separate storage file of AnarchyPhantoms' own. On startup, it hydrates `PhantomStatsTracker` from that data so in-game/Plan-panel numbers agree with history immediately, rather than only catching up as new events happen. Writes are fire-and-forget through Plan's async `QueryService#execute`, so nothing on the plugin's hot paths (including Folia per-entity/per-region scheduler threads) ever blocks on I/O. The one exception is "Phantoms Active Nearby" - a live, momentary count that's cheap to recompute and not meaningful to carry across a restart, so it's deliberately never persisted.
+| Stat | Description |
+|---|---|
+| Phantoms Spawned / Phantoms Provoked / Phantoms Calmed Down | Lifetime totals for this server |
+| Vetoed Spawns | Attempts that reached `world.spawn()` but were cancelled (surface/dimension checks, or another plugin) |
+| Location Pick Misses | Attempts that found no allowed surface block, so never reached `world.spawn()` |
+| End-Spawner Success Rate | Share of spawns that weren't vetoed (hidden until the spawner has tried) |
+| Location Pick Miss Rate | Share of attempts that found nowhere to spawn; if it's high, check `allowed-surface-blocks` for your map |
+| Recent phantom activity | The server's last 50 events, with the player involved |
 
-If Plan isn't installed, or its Query API capability isn't present, behavior is exactly what it was before: pure in-memory counters, no I/O, nothing written anywhere.
+Each event's **Details** show the surface block, the chance roll that let it happen, and the **build** (git commit) of AnarchyPhantoms that logged it, with `*` if that build had uncommitted changes. Look a build up with `/ap git info <hash>`.
+
+### How it's stored
+
+Three tables inside Plan's database:
+
+- `ap_phantom_events` holds one row per event (spawn, veto, location miss, provocation, calm-down) and feeds the recent-activity tables. Events older than `plan-integration.event-retention-days` (default 30) are removed automatically.
+- `ap_phantom_player_totals` and `ap_phantom_totals` hold lifetime totals per player and per server. They're updated in the same transaction as the events they count, so they always agree with the log, and they're kept when old events are removed.
+
+Every row records Plan's server UUID, so servers on a network sharing one MySQL database keep separate stats, just like Plan's own per-server data.
+
+**Every row in all three tables has the 7-character git hash of the AnarchyPhantoms build that wrote it** (`git_commit`, plus `git_dirty` = 1 if that build had uncommitted changes). On an event, that's the build that logged it; on a totals row, it's the build that last updated it. If a particular version misbehaves, you can pull up everything it logged (the column is indexed):
+
+```sql
+SELECT * FROM ap_phantom_events WHERE git_commit = 'a1b2c3d' ORDER BY at_millis;
+```
+
+Then `/ap git info a1b2c3d` shows what that commit changed. The hash is always exactly 7 characters: it's cut from the full commit hash rather than git's abbreviation, which can grow longer. A jar built without git metadata stamps `unknown` instead.
+
+Gameplay code never waits on the database. Events go into an in-memory buffer, and an async task writes them to Plan every 5 seconds in batches. If Plan's database is unavailable (still starting, during `/plan reload`, MySQL briefly down), events wait in the buffer and are written once it's back. Failed writes are retried, and the buffer is capped at 20,000 events so an outage can't exhaust memory. Whatever is still buffered at shutdown is written before the server stops.
+
+Plan's own data-removal commands are honored: `/plan db remove <player>` removes that player's phantom history too, and `/plan db clear` clears AnarchyPhantoms' tables.
+
+Upgrading from an earlier version keeps your history: the existing `ap_phantom_events` table is upgraded in place and the lifetime totals are rebuilt from it on first start. (The unused `ap_phantom_stats` / `ap_phantom_server_totals` tables from an earlier experimental version, if present, are left untouched and can be dropped.)
+
+To keep AnarchyPhantoms out of Plan entirely, set `plan-integration.enabled: false` and restart.
 
 ## Compatibility
 
@@ -254,10 +290,12 @@ src/main/java/com/anarchyphantoms/phantomcontrol/
 ├── PhantomProvocationTracker.java  # Per-entity "provoked" state via PersistentDataContainer
 ├── PhantomSoundListener.java       # Suppresses ambient phantom sounds until provoked
 ├── PhantomDebugNotifier.java       # Single dispatcher for debug output (console + anarchyphantoms.debug players)
-├── PhantomStatsTracker.java        # Spawn/provocation counters (in-memory, optionally persisted), fed to Plan (see below)
-├── PlanHook.java                   # Isolated Plan Player Analytics API access (optional soft-dependency)
-├── AnarchyPhantomsDataExtension.java # Plan DataExtension: exposes PhantomStatsTracker's counters to Plan's web panel
-├── PlanStatsRepository.java        # Persists PhantomStatsTracker's counters into Plan's own database via its Query API
+├── PhantomStatsTracker.java        # Turns gameplay activity into PhantomEvents (never blocks or throws); live "active nearby" count
+├── PhantomEvent.java               # One logged phantom event (type, player, location, roll, build)
+├── PhantomEventWriter.java         # Write-behind buffer: batches events to storage, retries failures, bounded memory
+├── PlanHook.java                   # Plan integration lifecycle: detection, setup, flushing, retention, /plan reload, /ap plan
+├── PlanStatsRepository.java        # Tables in Plan's own database (via its Query API): schema/migration, batched writes, reads
+├── AnarchyPhantomsDataExtension.java # The AnarchyPhantoms section of Plan's web panel
 ├── PluginUpdater.java              # Backs /ap update and /ap rollback: fetches/stages CI-validated builds via GitHub Releases
 ├── BuildInfo.java                  # Baked-in version/commit info + repo URL, shown by /ap ver
 └── GitHistory.java                 # Baked-in commit history, shown by /ap git / git info / git history
