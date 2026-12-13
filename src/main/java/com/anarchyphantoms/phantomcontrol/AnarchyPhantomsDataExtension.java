@@ -164,7 +164,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     @NumberProvider(
             text = "End-Spawn Location Misses",
-            description = "Times AnarchyPhantoms rolled to spawn a phantom near this player but found no allowed surface block (e.g. end stone/chorus) in any sampled column nearby - common on thin bridges or void-heavy outer End islands",
+            description = "Spawn rolls near this player that found no allowed surface block nearby (common on thin bridges or void-heavy outer End islands)",
             iconName = "triangle-exclamation",
             iconColor = Color.YELLOW,
             priority = 65,
@@ -289,7 +289,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     @PercentageProvider(
             text = "End-Spawner Success Rate",
-            description = "Share of AnarchyPhantoms' active spawn attempts that resulted in a live phantom, rather than being vetoed after world.spawn() (e.g. by the surface/dimension checks)",
+            description = "Share of active spawn attempts that produced a live phantom instead of being vetoed after world.spawn()",
             iconName = "chart-line",
             iconColor = Color.LIGHT_BLUE,
             priority = 80
@@ -300,7 +300,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     @NumberProvider(
             text = "Total Location Pick Misses",
-            description = "Server-wide count of pickSpawnLocation exhausting every sampled column with no allowed surface block found - i.e. attempts where the End-spawner never even reached world.spawn(), distinct from vetoed spawns above",
+            description = "Spawn attempts that found no allowed surface block in any sampled column, so never reached world.spawn() (distinct from vetoed spawns)",
             iconName = "triangle-exclamation",
             iconColor = Color.YELLOW,
             priority = 75
@@ -311,7 +311,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     @PercentageProvider(
             text = "Location Pick Miss Rate",
-            description = "Share of all End-spawner attempts (successful spawns + vetoed spawns + location-pick misses) that missed before ever reaching world.spawn(). A high/rising rate usually indicates allowed-surface-blocks or the spawn columns' horizontal spread need tuning for this map's terrain (thin bridges, void-heavy outer islands), rather than an issue with the surface/dimension veto checks themselves",
+            description = "Share of all End-spawner attempts that missed before reaching world.spawn(). A high rate suggests tuning allowed surface blocks or spawn spread",
             iconName = "chart-line",
             iconColor = Color.YELLOW,
             priority = 70
@@ -322,7 +322,7 @@ public final class AnarchyPhantomsDataExtension implements DataExtension {
 
     @NumberProvider(
             text = "Total Vetoed Spawns",
-            description = "Server-wide count of End-spawner attempts that reached world.spawn() but were rejected afterward (e.g. by PhantomSpawnListener's surface/dimension checks, or another plugin)",
+            description = "End-spawner attempts that reached world.spawn() but were rejected afterward (surface/dimension checks or another plugin)",
             iconName = "ban",
             iconColor = Color.RED,
             priority = 65
