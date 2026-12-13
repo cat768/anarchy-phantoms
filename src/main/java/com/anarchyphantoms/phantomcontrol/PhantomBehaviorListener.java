@@ -1,5 +1,7 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent;
+import io.papermc.paper.event.entity.EntityPushedByEntityAttackEvent;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Phantom;
 import org.bukkit.entity.Player;
@@ -14,19 +16,10 @@ import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 
 /**
  * Keeps phantoms passive (non-targeting) until a player actually attacks one.
- * Once attacked, that specific phantom becomes hostile (its normal AI target
- * behavior is allowed to proceed) for the configured provocation window.
+ * Once attacked, that specific phantom becomes hostile for the configured
+ * provocation window, and PhantomAggressionTuner keeps it attacking.
  */
 public final class PhantomBehaviorListener implements Listener {
-
-    // How often each provoked phantom rechecks whether its provocation
-    // window has expired, purely to fire the "reverted to passive" debug
-    // notification at roughly the moment it actually happens rather than
-    // only discovering it lazily next time something calls
-    // isCurrentlyProvoked(). Same per-entity EntityScheduler pattern as
-    // PhantomSoundListener's silence recheck, for the same Folia-safety
-    // reasons documented there.
-    private static final long EXPIRY_RECHECK_INTERVAL_TICKS = 20L; // once per second
 
     private final AnarchyPhantomsPlugin plugin;
     private final PhantomProvocationTracker tracker;
@@ -43,9 +36,9 @@ public final class PhantomBehaviorListener implements Listener {
     }
 
     /**
-     * Newly spawned phantoms start passive: no AI target, no burning-in-daylight
-     * quirks beyond vanilla, just no aggression. We don't alter pathfinding/flight,
-     * only targeting, so they still fly around and behave visually like phantoms.
+     * Newly spawned phantoms start passive: no AI target, just no aggression.
+     * We don't alter pathfinding/flight, only targeting, so they still fly
+     * around and behave visually like phantoms.
      */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPhantomSpawn(EntitySpawnEvent event) {
@@ -55,54 +48,28 @@ public final class PhantomBehaviorListener implements Listener {
         if (!plugin.getSettings().isPassiveUntilAttacked()) {
             return;
         }
-        // Ensure freshly spawned phantoms have no lingering target and are
-        // marked not-provoked (PDC is empty by default on a new entity, so
-        // this is mostly defensive in case of plugin reload mid-life).
+        // Ensure freshly spawned phantoms have no lingering target (PDC is
+        // empty on a new entity, so it's already not-provoked).
         phantom.setTarget(null);
-
-        // Only relevant if provocation can actually expire; a permanent
-        // provocation window (-1) never needs an expiry recheck.
-        if (plugin.getSettings().getProvokedDurationTicks() >= 0) {
-            startExpiryRecheckTask(phantom);
-        }
     }
 
     /**
-     * Schedules this phantom's own periodic provocation-expiry check via its
-     * EntityScheduler, so a time-limited provocation window lapsing (which
-     * fires no Bukkit event on its own) still produces a timely
-     * "reverted to passive" debug line instead of only being noticed the
-     * next time the phantom happens to try targeting something.
+     * A phantom coming back into the world (chunk load, server restart)
+     * keeps its PDC provoked flag but loses every scheduled task, including
+     * the one that keeps it attacking and the one that ends its provocation.
+     * Hand it back to the aggression tuner, which resumes the pursuit if the
+     * window is still open, or reverts the phantom to passive if it lapsed
+     * while unloaded. Fires on fresh spawns too, where the flag is never set.
      */
-    private void startExpiryRecheckTask(Phantom phantom) {
-        phantom.getScheduler().runAtFixedRate(
-                plugin,
-                task -> {
-                    if (!plugin.getSettings().isPassiveUntilAttacked()) {
-                        task.cancel();
-                        return;
-                    }
-                    if (!tracker.isProvoked(phantom)) {
-                        // Never provoked yet, or already handled below and
-                        // cleared - either way nothing to expire right now.
-                        return;
-                    }
-                    if (isCurrentlyProvoked(phantom)) {
-                        return; // still within the provocation window
-                    }
-                    // Window just lapsed: clear tracked state and report the
-                    // passive/silent transition once, then stop rechecking
-                    // this specific phantom - it only re-arms via a fresh
-                    // onPhantomDamaged provocation, which starts a new task.
-                    tracker.clearProvoked(phantom);
-                    debugNotifier.becamePassive(phantom.getLocation(), "provocation window expired");
-                    statsTracker.recordProvocationExpired(phantom.getLocation(), "provocation window expired");
-                    task.cancel();
-                },
-                null, // retired callback: phantom already gone, nothing to clean up
-                EXPIRY_RECHECK_INTERVAL_TICKS,
-                EXPIRY_RECHECK_INTERVAL_TICKS
-        );
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPhantomAddedToWorld(EntityAddToWorldEvent event) {
+        if (!(event.getEntity() instanceof Phantom phantom)) {
+            return;
+        }
+        if (!plugin.getSettings().isPassiveUntilAttacked()) {
+            return;
+        }
+        aggressionTuner.resume(phantom);
     }
 
     /**
@@ -146,7 +113,14 @@ public final class PhantomBehaviorListener implements Listener {
 
     /**
      * When a phantom takes damage from a player (directly, or via a projectile
-     * fired by a player), mark it provoked so it becomes hostile and vocal.
+     * fired by a player), provoke it and point it at that player.
+     *
+     * This runs on every player hit, not only the first. An already-provoked
+     * phantom still needs re-engaging: vanilla drops its target after each
+     * swoop (see PhantomAggressionTuner), a different player may be the one
+     * hitting it now, and its controller task may have been lost to a chunk
+     * unload. Only the passive-to-aggressive transition is reported to
+     * debug output and stats.
      */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPhantomDamaged(EntityDamageByEntityEvent event) {
@@ -159,31 +133,49 @@ public final class PhantomBehaviorListener implements Listener {
             return;
         }
 
-        boolean newlyProvoked = tracker.markProvoked(phantom, phantom.getWorld().getFullTime());
+        // Window-aware rather than the raw PDC flag: a flag left behind by
+        // a lapsed provocation must count as a fresh one.
+        boolean newlyProvoked = !isCurrentlyProvoked(phantom);
+        tracker.markProvoked(phantom, phantom.getWorld().getFullTime());
+        tracker.setLastAttacker(phantom, attacker.getUniqueId());
+
+        // Point it at whoever just hit it, immediately. A plugin-set target
+        // doesn't fire EntityTargetEvent, and the phantom is already marked
+        // provoked above, so nothing vetoes this.
+        phantom.setTarget(attacker);
+        aggressionTuner.engage(phantom);
+
         if (newlyProvoked) {
-            // Force immediate re-acquisition of the attacker as a target.
-            // Without this, the phantom is correctly marked provoked and
-            // future EntityTargetLivingEntityEvents will be allowed through,
-            // but vanilla AI doesn't necessarily retry target acquisition
-            // right away (it already failed once while the phantom was
-            // passive, and phantom target goals back off for a bit after a
-            // failed attempt). That left provoked phantoms sitting idle for
-            // several seconds after being hit instead of attacking, which is
-            // the actual bug this line fixes.
-            phantom.setTarget(attacker);
             debugNotifier.becameAggressive(phantom.getLocation(), "attacked by player " + attacker.getName());
             statsTracker.recordProvocation(attacker, phantom.getLocation(), "attacked by player " + attacker.getName());
-            // (Re-)arm the expiry recheck now that this phantom has a fresh
-            // provocation window to eventually fall out of.
-            if (plugin.getSettings().getProvokedDurationTicks() >= 0) {
-                startExpiryRecheckTask(phantom);
-            }
-            // Make the provocation actually mean something: boost this
-            // phantom's attack damage and (if enabled) start its
-            // relentless-reengagement pulse, instead of leaving it to
-            // vanilla's single-swoop-then-long-idle attack pattern (see
-            // PhantomAggressionTuner javadoc).
-            aggressionTuner.onProvoked(phantom, attacker);
+        }
+    }
+
+    /**
+     * A provoked phantom isn't knocked back by players' hits (with
+     * relentless-reengagement). Each hit already makes vanilla abort the
+     * swoop in progress; the knockback on top carries the phantom out of
+     * reach, so a player who keeps swinging is almost never touched.
+     * Without the knockback, the phantom's dive carries it through to the
+     * player, where PhantomAggressionTuner's contact bite can land.
+     *
+     * Paper fires its knockback-by-entity event as a subclass of this one,
+     * so this catches melee and projectile knockback without using the
+     * deprecated-for-removal Bukkit/destroystokyo event classes.
+     */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onPhantomKnockback(EntityPushedByEntityAttackEvent event) {
+        if (!(event.getEntity() instanceof Phantom phantom)) {
+            return;
+        }
+        if (!plugin.getSettings().isPassiveUntilAttacked() || !plugin.getSettings().isRelentlessReengagement()) {
+            return;
+        }
+        if (resolvePlayerAttacker(event.getPushedBy()) == null) {
+            return;
+        }
+        if (isCurrentlyProvoked(phantom)) {
+            event.setCancelled(true);
         }
     }
 
@@ -209,21 +201,7 @@ public final class PhantomBehaviorListener implements Listener {
      * yet elapsed.
      */
     private boolean isCurrentlyProvoked(Phantom phantom) {
-        if (!tracker.isProvoked(phantom)) {
-            return false;
-        }
-
-        long provokedDuration = plugin.getSettings().getProvokedDurationTicks();
-        if (provokedDuration < 0) {
-            return true; // permanent provocation once attacked
-        }
-
-        long provokedAt = tracker.getProvokedAtTick(phantom);
-        if (provokedAt < 0) {
-            return false;
-        }
-
-        long now = phantom.getWorld().getFullTime();
-        return (now - provokedAt) <= provokedDuration;
+        return tracker.isCurrentlyProvoked(phantom, phantom.getWorld().getFullTime(),
+                plugin.getSettings().getProvokedDurationTicks());
     }
 }

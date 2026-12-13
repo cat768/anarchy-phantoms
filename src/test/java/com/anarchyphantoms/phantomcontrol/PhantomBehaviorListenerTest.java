@@ -120,14 +120,17 @@ class PhantomBehaviorListenerTest extends PluginTestBase {
         // has this attribute present on a Phantom, so this is purely a mock
         // setup step, not something PhantomAggressionTuner needs to handle.
         ((PhantomMock) phantom).registerAttribute(Attribute.ATTACK_DAMAGE);
+        // A size-0 phantom keeps the generic default of 2 on Paper, but a
+        // bigger one has 6 + size. Use a non-default base so the assertion
+        // proves the boost scales the real base, not the generic default.
+        phantom.getAttribute(Attribute.ATTACK_DAMAGE).setBaseValue(6.0);
 
-        double vanillaDefault = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getDefaultValue();
         double expectedMultiplier = plugin.getSettings().getProvokedDamageMultiplier();
 
         ((PhantomMock) phantom).simulateDamage(2.0, attacker);
 
-        double boostedValue = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getBaseValue();
-        assertEquals(vanillaDefault * expectedMultiplier, boostedValue, 0.001,
+        double boostedValue = phantom.getAttribute(Attribute.ATTACK_DAMAGE).getValue();
+        assertEquals(6.0 * expectedMultiplier, boostedValue, 0.001,
                 "A provoked phantom's attack damage must be multiplied by provoked-damage-multiplier");
     }
 }

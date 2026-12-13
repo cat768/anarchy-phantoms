@@ -5,6 +5,8 @@ import org.bukkit.entity.Phantom;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 
+import java.util.UUID;
+
 /**
  * Tracks, per individual phantom entity, whether it has been provoked
  * (attacked by a player). Provoked state is stored directly on the entity
@@ -15,10 +17,12 @@ public final class PhantomProvocationTracker {
 
     private final NamespacedKey provokedKey;
     private final NamespacedKey provokedAtKey;
+    private final NamespacedKey lastAttackerKey;
 
     public PhantomProvocationTracker(AnarchyPhantomsPlugin plugin) {
         this.provokedKey = new NamespacedKey(plugin, "provoked");
         this.provokedAtKey = new NamespacedKey(plugin, "provoked_at_tick");
+        this.lastAttackerKey = new NamespacedKey(plugin, "last_attacker");
     }
 
     /**
@@ -42,6 +46,52 @@ public final class PhantomProvocationTracker {
         PersistentDataContainer data = phantom.getPersistentDataContainer();
         data.remove(provokedKey);
         data.remove(provokedAtKey);
+        data.remove(lastAttackerKey);
+    }
+
+    /**
+     * Records the player who most recently hit this phantom: the one it
+     * goes after. Stored on the entity (not in memory) so a phantom that is
+     * unloaded and reloaded mid-provocation still knows who it's angry at.
+     */
+    public void setLastAttacker(Phantom phantom, UUID attackerId) {
+        phantom.getPersistentDataContainer().set(lastAttackerKey, PersistentDataType.STRING, attackerId.toString());
+    }
+
+    /** The player who most recently hit this phantom, or null if unknown. */
+    public UUID getLastAttacker(Phantom phantom) {
+        String value = phantom.getPersistentDataContainer().get(lastAttackerKey, PersistentDataType.STRING);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether the phantom is provoked right now: flagged, and (for a finite
+     * window) provoked no more than durationTicks ago. Unlike
+     * {@link #isProvoked}, a flag left behind after the window lapsed
+     * (e.g. the phantom was unloaded before its expiry task ran) does not
+     * count.
+     *
+     * @param durationTicks the provocation window; negative means permanent
+     */
+    public boolean isCurrentlyProvoked(Phantom phantom, long nowTick, long durationTicks) {
+        if (!isProvoked(phantom)) {
+            return false;
+        }
+        if (durationTicks < 0) {
+            return true;
+        }
+        long provokedAt = getProvokedAtTick(phantom);
+        if (provokedAt < 0) {
+            return false;
+        }
+        return (nowTick - provokedAt) <= durationTicks;
     }
 
     public boolean isProvoked(Phantom phantom) {

@@ -1,190 +1,334 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import org.bukkit.Effect;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.NamespacedKey;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.entity.Phantom;
 import org.bukkit.entity.Player;
 import org.bukkit.util.Vector;
 
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
- * Makes a provoked phantom actually fight like it means it.
+ * Drives a provoked phantom so that it actually keeps attacking.
  *
- * Vanilla phantom AI is built around one lazy swoop attack followed by a long
- * climb-and-circle cooldown before it lines up another pass - fine for the
- * occasional insomnia pest, useless for something we want to be a genuine
- * threat once provoked. {@link PhantomBehaviorListener} only ever decided
- * *whether* a phantom is allowed to target a player at all; nothing in this
- * plugin previously touched how hard or how often it actually attacked once
- * it had a target, so a "provoked" phantom still hit like a normal vanilla
- * one - a single swoop, then several seconds of doing nothing.
+ * <h2>Why this is needed</h2>
+ * Vanilla phantom AI (checked against the Paper 1.21.9 server bytecode, and
+ * measured with a bot on a live 1.21.9 server):
+ * <ul>
+ *   <li>{@code PhantomSweepAttackGoal#stop()} calls {@code setTarget(null)}
+ *       at the end of <em>every</em> swoop, whether it connected or not.
+ *       The phantom then depends on {@code PhantomAttackPlayerTargetGoal} to
+ *       find a player again, and on Paper that scan skips anyone who isn't
+ *       an insomniac while {@code phantoms-only-attack-insomniacs} is true,
+ *       the default. Players in The End generally aren't insomniacs.</li>
+ *   <li>The same goal aborts the swoop as soon as the phantom is hurt
+ *       ({@code hurtTime > 0}), and the hit's knockback carries it away. So
+ *       a player who fights back cancels nearly every attack: a phantom
+ *       being fought landed 1-2 hits in 40 seconds, against ~15-20 when
+ *       left alone after one hit.</li>
+ * </ul>
  *
- * This class closes that gap for any phantom currently marked provoked by
- * {@link PhantomProvocationTracker}:
- *
- *  - Applies a configurable multiplier to the phantom's ATTACK_DAMAGE
- *    attribute the moment it's provoked, so each connecting swoop actually
- *    hurts instead of being a tickle.
- *  - Runs a per-phantom re-engagement task (via the entity's own
- *    EntityScheduler - see the Folia-safety notes in PhantomSoundListener)
- *    that periodically re-targets the attacker and gives the phantom a
- *    velocity nudge toward them, shortening the effective gap between
- *    attack passes instead of letting vanilla's own back-off timer decide
- *    when it feels like trying again.
- *
- * None of this touches passive/un-provoked phantoms - they're untouched and
- * still can't even acquire a target, per PhantomBehaviorListener.
+ * <h2>What it does</h2>
+ * <ul>
+ *   <li>{@link #engage} (every player hit): applies the damage boost and
+ *       makes sure the phantom's controller is running.</li>
+ *   <li>The controller (one per phantom, run every tick on the phantom's
+ *       own EntityScheduler for Folia safety; see PhantomSoundListener):
+ *       <ul>
+ *         <li>always: re-targets the last attacker whenever vanilla has
+ *             dropped the target. Without this a provoked phantom gets at
+ *             most one swoop, so it isn't optional;</li>
+ *         <li>with {@code relentless-reengagement}: bites the attacker on
+ *             contact even when vanilla aborted the swoop, and periodically
+ *             nudges the phantom toward them;</li>
+ *         <li>when the provocation window lapses: reverts the phantom to
+ *             passive and removes the boost.</li>
+ *       </ul></li>
+ *   <li>{@link #resume} restarts the controller for a phantom that comes
+ *       back into the world (chunk load, restart) still provoked. Scheduled
+ *       tasks don't survive an entity being unloaded; its PDC does.</li>
+ * </ul>
  */
 public final class PhantomAggressionTuner {
 
-    // How often a provoked phantom is nudged back toward its target and has
-    // its target re-affirmed. Deliberately shorter than vanilla's own
-    // between-swoop pause so the phantom is re-committing to the chase well
-    // before it would have drifted off on its own.
-    private static final long REENGAGE_INTERVAL_TICKS = 15L; // 0.75s
+    // The controller runs every tick while a phantom is provoked: contact
+    // with the attacker lasts only a tick or two, so the bite check can't be
+    // sampled any coarser. Everything it does per tick is a few field reads
+    // and one bounding-box test, for the handful of phantoms a player has
+    // provoked at once.
+    private static final long CONTROLLER_PERIOD_TICKS = 1L;
 
-    // Horizontal/vertical speed applied toward the target on each
-    // re-engagement pulse. Phantoms already have their own flight physics;
-    // this is a nudge on top of that, not a replacement for it, so it's kept
-    // modest to avoid fighting the vanilla swoop arc into something jerky.
+    // How long a provoked phantom is left without a target before it's
+    // re-armed. Not zero on purpose: PhantomAttackStrategyGoal only resets
+    // its swoop timer (to ~10 ticks) when it stops and restarts, and the
+    // goal selector only notices the dropped target on its next evaluation
+    // (every other tick). Re-arming on the very next tick skips that
+    // restart and leaves the phantom on vanilla's 8-11 s swoop cooldown
+    // instead; measured on Paper 1.21.9, that halved how often it attacked.
+    private static final int RETARGET_DELAY_TICKS = 4;
+
+    // How often a provoked phantom is nudged toward its attacker
+    // (relentless-reengagement).
+    private static final int NUDGE_INTERVAL_TICKS = 15; // 0.75s
+
+    // Speed applied toward the target on each nudge. Phantoms already have
+    // their own flight physics; this is a nudge on top of that, so it's kept
+    // modest to avoid fighting the swoop arc.
     private static final double REENGAGE_NUDGE_SPEED = 0.65;
+
+    // Minimum gap between two contact bites from the same phantom. Matches
+    // a player's own hurt-invulnerability window, so a bite never lands
+    // inside the i-frames of the previous one.
+    private static final int BITE_COOLDOWN_TICKS = 20;
+
+    // Vanilla's swoop hit test inflates the phantom's box by this much
+    // (PhantomSweepAttackGoal#tick). The bite uses the same reach.
+    private static final double BITE_REACH = 0.2;
 
     private final AnarchyPhantomsPlugin plugin;
     private final PhantomProvocationTracker tracker;
     private final PhantomDebugNotifier debugNotifier;
+    private final PhantomStatsTracker statsTracker;
+    private final NamespacedKey damageBoostKey;
+
+    /**
+     * Live controllers by phantom entity UUID, so there's never more than
+     * one per phantom. Each entry is only touched from that phantom's own
+     * EntityScheduler thread once created.
+     */
+    private final Map<UUID, ControllerState> controllers = new ConcurrentHashMap<>();
+
+    /** Per-phantom controller bookkeeping. */
+    private static final class ControllerState {
+        int ticksRun;
+        int ticksWithoutTarget;
+        int lastBiteTick = -BITE_COOLDOWN_TICKS;
+    }
 
     public PhantomAggressionTuner(AnarchyPhantomsPlugin plugin, PhantomProvocationTracker tracker) {
         this.plugin = plugin;
         this.tracker = tracker;
         this.debugNotifier = plugin.getDebugNotifier();
+        this.statsTracker = plugin.getStatsTracker();
+        this.damageBoostKey = new NamespacedKey(plugin, "provoked_damage_boost");
     }
 
     /**
-     * Called by {@link PhantomBehaviorListener} the moment a phantom
-     * transitions from not-provoked to provoked. Always applies the damage
-     * boost, and starts the re-engagement task if that feature is enabled.
-     * Safe to call again on an already-tuned phantom: the attribute set is
-     * idempotent (always recomputed off the attribute's own unmodified
-     * default, never off its current possibly-already-boosted value), and
-     * the old re-engagement task simply exits next time it finds the
-     * phantom no longer provoked (see isStillActive) - so there's never more
-     * than one live task per phantom in practice, since a fresh provocation
-     * only happens after the previous one has already expired.
+     * Called by {@link PhantomBehaviorListener} on every player hit that
+     * (re)provokes a phantom. Safe to call any number of times: the damage
+     * boost is a single keyed modifier that's replaced, not stacked, and the
+     * controller task is only started if this phantom doesn't have one yet.
      */
-    public void onProvoked(Phantom phantom, Player attacker) {
-        applyDamageMultiplier(phantom);
-        if (plugin.getSettings().isRelentlessReengagement()) {
-            startReengagementTask(phantom, attacker);
+    public void engage(Phantom phantom) {
+        applyDamageBoost(phantom);
+        ensureController(phantom);
+    }
+
+    /**
+     * Restarts the controller for a phantom that is (re)added to the world
+     * still carrying a provoked flag. If the window has already lapsed, the
+     * controller's first run reverts the phantom to passive and cleans up.
+     */
+    public void resume(Phantom phantom) {
+        if (tracker.isProvoked(phantom)) {
+            ensureController(phantom);
         }
     }
 
     /**
-     * Multiplies the phantom's base attack damage attribute by the
-     * configured factor. Uses setBaseValue rather than stacking a modifier,
-     * so repeated calls (e.g. a re-provocation after the window lapsed and
-     * the phantom gets hit again later) don't compound on top of a previous
-     * boost - it's always "vanilla base * multiplier", not "current * multiplier".
+     * Applies provoked-damage-multiplier as a single keyed MULTIPLY_SCALAR_1
+     * modifier on top of the phantom's own attack damage, replacing any
+     * earlier copy. (That's 2 for a size-0 phantom, which is every phantom
+     * this plugin spawns: vanilla only sets 6 + size when the size changes
+     * away from the default. Measured on Paper 1.21.9.) A modifier rather
+     * than a rewritten base value doesn't stack, scales whatever the real
+     * base is, picks up a changed multiplier after /ap reload on the next
+     * hit, and lets {@link #removeDamageBoost} undo it exactly when
+     * provocation ends.
      */
-    private void applyDamageMultiplier(Phantom phantom) {
+    private void applyDamageBoost(Phantom phantom) {
+        AttributeInstance attack = phantom.getAttribute(Attribute.ATTACK_DAMAGE);
+        if (attack == null) {
+            return;
+        }
+        attack.removeModifier(damageBoostKey);
         double multiplier = plugin.getSettings().getProvokedDamageMultiplier();
-        AttributeInstance attackAttribute = phantom.getAttribute(Attribute.ATTACK_DAMAGE);
-        if (attackAttribute == null) {
-            return; // defensive: this attribute always exists on a Phantom, but never trust it blindly
-        }
-
-        // Base the multiplier off whatever base value the attribute already
-        // had *before* we've ever touched it, not off getDefaultAttributes()
-        // (which reflects vanilla's un-modified default and would ignore
-        // any other plugin/datapack that legitimately changes a phantom's
-        // base attack damage before this one gets a chance to run).
-        // We stash that original base once via PDC-free means: since
-        // AttributeInstance has no "was this already boosted" flag of its
-        // own, we simply avoid re-multiplying an already-boosted value by
-        // only ever computing off the attribute's default (unmodified)
-        // value, which AttributeInstance itself tracks separately from the
-        // current base value.
-        double unmodifiedDefault = attackAttribute.getDefaultValue();
-        double boosted = unmodifiedDefault * multiplier;
-
-        if (attackAttribute.getBaseValue() != boosted) {
-            attackAttribute.setBaseValue(boosted);
+        if (multiplier != 1.0) {
+            attack.addModifier(new AttributeModifier(damageBoostKey, multiplier - 1.0,
+                    AttributeModifier.Operation.MULTIPLY_SCALAR_1));
         }
     }
 
+    private void removeDamageBoost(Phantom phantom) {
+        AttributeInstance attack = phantom.getAttribute(Attribute.ATTACK_DAMAGE);
+        if (attack != null) {
+            attack.removeModifier(damageBoostKey);
+        }
+    }
+
+    private void ensureController(Phantom phantom) {
+        ControllerState state = new ControllerState();
+        if (controllers.putIfAbsent(phantom.getUniqueId(), state) != null) {
+            return; // already running
+        }
+        scheduleNextRun(phantom, state);
+    }
+
     /**
-     * Starts (or restarts) this phantom's own periodic re-engagement pulse
-     * via its EntityScheduler. Each pulse re-targets the attacker (in case
-     * vanilla AI let the target lapse) and gives the phantom a velocity
-     * nudge toward them, so the effective time between attack passes is
-     * governed by us, not by vanilla's own leisurely swoop-cooldown timer.
+     * The controller is a chain of one-shot delayed runs rather than a
+     * fixed-rate task: each run schedules the next only while the phantom
+     * should stay controlled, so stopping is just not rescheduling (no
+     * cancel() bookkeeping), and the retired callback covers the phantom
+     * being removed or unloaded in between.
      */
-    private void startReengagementTask(Phantom phantom, Player attacker) {
-        phantom.getScheduler().runAtFixedRate(
+    private void scheduleNextRun(Phantom phantom, ControllerState state) {
+        UUID id = phantom.getUniqueId();
+        ScheduledTask next = phantom.getScheduler().runDelayed(
                 plugin,
                 task -> {
-                    if (!isStillActive(phantom, attacker)) {
-                        task.cancel();
-                        return;
+                    if (controllerRun(phantom, state)) {
+                        scheduleNextRun(phantom, state);
+                    } else {
+                        controllers.remove(id, state);
                     }
-                    pulse(phantom, attacker);
                 },
-                null, // retired callback: phantom already gone, nothing to clean up
-                REENGAGE_INTERVAL_TICKS,
-                REENGAGE_INTERVAL_TICKS
+                () -> controllers.remove(id, state), // retired: phantom removed/unloaded
+                CONTROLLER_PERIOD_TICKS
         );
+        if (next == null) {
+            controllers.remove(id, state); // phantom already retired, nothing scheduled
+        }
     }
 
-    /**
-     * A re-engagement task should keep running as long as: the plugin's
-     * passive-until-attacked behavior is still on, this exact phantom is
-     * still marked provoked (naturally stops once the provocation window
-     * expires, or immediately if the feature is disabled mid-flight), and
-     * the attacker is still a valid, online, living target.
-     */
-    private boolean isStillActive(Phantom phantom, Player attacker) {
-        if (!plugin.getSettings().isPassiveUntilAttacked()) {
-            return false;
-        }
-        if (!plugin.getSettings().isRelentlessReengagement()) {
-            return false;
-        }
-        if (!tracker.isProvoked(phantom)) {
-            return false;
-        }
-        return attacker.isOnline() && attacker.isValid() && !attacker.isDead();
-    }
-
-    /**
-     * One re-engagement pulse: re-affirm the target (cheap no-op if it's
-     * already the current target) and nudge velocity toward the attacker so
-     * the phantom is always actively closing distance rather than coasting
-     * through however much of its circle-back arc vanilla AI had queued up.
-     */
-    private void pulse(Phantom phantom, Player attacker) {
-        if (!phantom.getWorld().equals(attacker.getWorld())) {
-            return; // different world (e.g. attacker left The End) - nothing sensible to nudge toward
+    /** One controller run. Returns whether the controller should keep running. */
+    private boolean controllerRun(Phantom phantom, ControllerState state) {
+        state.ticksRun++;
+        PluginSettings settings = plugin.getSettings();
+        if (!settings.isPassiveUntilAttacked()) {
+            return false; // provocation is meaningless with the feature off: vanilla AI governs
         }
 
-        if (phantom.getTarget() != attacker) {
+        long now = phantom.getWorld().getFullTime();
+        if (!tracker.isCurrentlyProvoked(phantom, now, settings.getProvokedDurationTicks())) {
+            if (tracker.isProvoked(phantom)) {
+                revertToPassive(phantom);
+            }
+            return false;
+        }
+
+        Player attacker = resolveAttacker(phantom);
+        if (attacker == null) {
+            return true; // offline, dead, elsewhere: stay provoked and wait for them
+        }
+
+        if (phantom.getTarget() != null) {
+            state.ticksWithoutTarget = 0;
+        } else if (++state.ticksWithoutTarget >= RETARGET_DELAY_TICKS) {
+            // Vanilla dropped the target at the end of a swoop and (on Paper,
+            // for a non-insomniac) won't pick it back up on its own.
+            state.ticksWithoutTarget = 0;
             phantom.setTarget(attacker);
+            debugNotifier.debug("Phantom at " + formatLocation(phantom.getLocation())
+                    + " re-targeted " + attacker.getName() + " after its swoop ended");
         }
 
-        Location phantomLoc = phantom.getLocation();
-        Location targetLoc = attacker.getLocation();
-        Vector direction = targetLoc.toVector().subtract(phantomLoc.toVector());
-        double distanceSquared = direction.lengthSquared();
-        if (distanceSquared < 0.01) {
-            return; // already essentially on top of the target, nothing to nudge toward
+        if (settings.isRelentlessReengagement()) {
+            tryContactBite(phantom, attacker, state);
+            if (state.ticksRun % NUDGE_INTERVAL_TICKS == 0) {
+                nudgeToward(phantom, attacker);
+            }
         }
+        return true;
+    }
 
+    /**
+     * Bites the attacker if the phantom is touching them, using vanilla's own
+     * swoop hit test and hit (Mob#doHurtTarget, via LivingEntity#attack).
+     *
+     * Needed because vanilla only bites at the end of an uninterrupted swoop,
+     * and PhantomSweepAttackGoal aborts the swoop whenever the phantom is
+     * hurt (hurtTime > 0). A player who keeps hitting back therefore cancels
+     * nearly every attack: measured on Paper 1.21.9, a phantom being fought
+     * landed 1-2 hits in 40 seconds, against ~15-20 when left alone.
+     */
+    private void tryContactBite(Phantom phantom, Player attacker, ControllerState state) {
+        if (state.ticksRun - state.lastBiteTick < BITE_COOLDOWN_TICKS) {
+            return;
+        }
+        if (!phantom.getBoundingBox().expand(BITE_REACH).overlaps(attacker.getBoundingBox())) {
+            return;
+        }
+        state.lastBiteTick = state.ticksRun;
+        phantom.attack(attacker);
+        if (!phantom.isSilent()) {
+            phantom.getWorld().playEffect(phantom.getLocation(), Effect.PHANTOM_BITE, 0);
+        }
+        debugNotifier.debug("Phantom at " + formatLocation(phantom.getLocation())
+                + " bit " + attacker.getName() + " on contact");
+    }
+
+    /**
+     * The provocation window just lapsed: clear tracked state, take the
+     * boost off, drop the target, and report the transition once.
+     */
+    private void revertToPassive(Phantom phantom) {
+        tracker.clearProvoked(phantom);
+        removeDamageBoost(phantom);
+        phantom.setTarget(null);
+        debugNotifier.becamePassive(phantom.getLocation(), "provocation window expired");
+        statsTracker.recordProvocationExpired(phantom.getLocation(), "provocation window expired");
+    }
+
+    /**
+     * The player this phantom should be going after: its most recent
+     * attacker, if they're online, alive, attackable, and in this phantom's
+     * world and (on Folia) region. Looked up by UUID each time rather than
+     * held as a Player reference, so it survives the attacker relogging and
+     * the phantom being reloaded.
+     */
+    private Player resolveAttacker(Phantom phantom) {
+        UUID attackerId = tracker.getLastAttacker(phantom);
+        if (attackerId == null) {
+            return null;
+        }
+        Player attacker = plugin.getServer().getPlayer(attackerId);
+        if (attacker == null || !attacker.isOnline() || attacker.isDead()) {
+            return null;
+        }
+        // Folia: an entity owned by another region can't be touched from this
+        // thread. Always true on Paper's main thread.
+        if (!plugin.getServer().isOwnedByCurrentRegion(attacker)) {
+            return null;
+        }
+        if (!attacker.getWorld().equals(phantom.getWorld())) {
+            return null;
+        }
+        GameMode mode = attacker.getGameMode();
+        if (mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR) {
+            return null; // vanilla never lets a mob attack these anyway
+        }
+        return attacker;
+    }
+
+    /**
+     * Blends the phantom's velocity toward its attacker, so it presses the
+     * attack instead of coasting through a long circle-back arc.
+     */
+    private void nudgeToward(Phantom phantom, Player attacker) {
+        Vector direction = attacker.getLocation().toVector().subtract(phantom.getLocation().toVector());
+        if (direction.lengthSquared() < 0.01) {
+            return; // already on top of the target
+        }
         Vector nudge = direction.normalize().multiply(REENGAGE_NUDGE_SPEED);
-        // Blend with existing velocity rather than replacing it outright, so
-        // this reads as "pressing the attack harder" rather than teleporting
-        // the phantom's momentum every pulse.
         phantom.setVelocity(phantom.getVelocity().multiply(0.4).add(nudge));
-
-        debugNotifier.debug("Phantom at " + formatLocation(phantomLoc)
-                + " re-engaged toward " + attacker.getName());
     }
 
     private static String formatLocation(Location location) {
