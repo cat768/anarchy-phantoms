@@ -1,583 +1,295 @@
 name: Build
 
-# Runs a fast MockBukkit/JUnit behavioral test suite first (unit-test),
-# gating everything else. On push to main / workflow_dispatch, it then
-# compiles the jar once and smoke-tests it against four separate matrices,
-# covering every supported Paper AND Folia version (>= MIN_MC_VERSION) that
-# currently has a STABLE build, discovered at runtime from PaperMC's Fill
-# API:
-#   1. Paper, no plugins
-#   2. Folia, no plugins
-#   3. Paper, with Plan Player Analytics (latest release) also installed
-#   4. Folia, with Plan Player Analytics (latest release) also installed
-# The two "with Plan" matrices exist because AnarchyPhantoms has an optional
-# soft-dependency integration with Plan (see PlanHook.java) - matrices 3/4
-# smoke-test that integration actually engages, not just that the jar loads
-# with Plan present. All four are one discovered version list fanned out by
-# the `plan` axis - see generate-matrix.sh - rather than four independent
-# Fill-discovery passes.
+# Pipeline (push to main / manual dispatch):
 #
-# Publishing only happens if every leg of every one of the four matrices
-# passes. On a pull_request, only unit-test runs (see the `if:` on every
-# other job) - PRs get fast behavioral feedback without spending CI time on
-# the full boot-matrix or attempting to cut a release from an unmerged head.
+#   build ─────────────┐
+#                      ├─> smoke-test (one leg per server/version) ─> publish
+#   generate-matrix ───┘
 #
-# Paper 1.21.9 is additionally pinned (always included in the Paper leg,
-# independent of Fill discovery) since it's this plugin's actual production
-# target. Unlike every other version in the matrix, 1.21.9 never had a
-# STABLE build at all (PaperMC's Fill data shows it as ALPHA-only, marked
-# unsupported since 07/10/2025, superseded by 1.21.10 same cycle) - so its
-# leg is smoke-tested against the best available ALPHA build instead. See
-# PINNED_PAPER_VERSIONS in generate-matrix.sh for details.
+# - build: `mvn package` runs the MockBukkit/JUnit suite AND packages the
+#   jar in one pass, so tests run exactly once. On pull requests this is
+#   the only job (fast feedback, no server boots, no release attempts).
+# - generate-matrix: every Paper + Folia version >= MIN_MC_VERSION with a
+#   STABLE build on PaperMC's Fill API, plus pinned Paper 1.21.9 (ALPHA-only,
+#   the production target - see scripts/generate-matrix.sh). Also resolves
+#   Plan's download URL once for every leg.
+# - smoke-test: each leg downloads its server once and boots it twice: with
+#   AnarchyPhantoms alone, then with Plan Player Analytics installed too
+#   (asserting PlanHook really engaged). See scripts/smoke-test.sh.
+# - publish: only when every leg passed. Ships the exact bytes that were
+#   tested as git-<sha> (permanent prerelease, the /ap rollback target) and
+#   moves the rolling "latest" tag + release to this commit.
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', '.gitignore']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', '.gitignore']
   workflow_dispatch: {}
 
-# On a pull_request event, only the fast `unit-test` job runs (see each
-# job's own `if:` condition below) - the compile/boot-matrix/publish
-# pipeline stays push-to-main/workflow_dispatch only, exactly as before.
-# This keeps PR feedback fast (behavioral tests only, ~1 minute) without
-# spending CI minutes booting real servers or attempting to cut a release
-# from an unmerged PR head on every push to a branch.
-
-env:
-  # Floor for the smoke-test matrix. Only this version and newer are
-  # considered, for both Paper and Folia — versions below this are never
-  # smoke-tested even if Fill reports a stable build for them. Bump this
-  # when you intentionally drop support for older MC versions.
-  MIN_MC_VERSION: "1.21.9"
-  # Where smoke-test.sh downloads Plan Player Analytics from for the two
-  # "with Plan" legs of the matrix (see PLAN_MODE below). Left empty on
-  # purpose: smoke-test.sh's resolve_plan_jar_url() resolves the real
-  # download URL from Plan's latest GitHub release at run time instead of
-  # trusting a fixed ".../releases/latest/download/Plan.jar" URL to exist -
-  # Plan's own release history shows the exact asset name isn't always
-  # "Plan.jar". Set this to a specific URL only to pin Plan to a fixed
-  # build instead of always testing against latest.
-  PLAN_JAR_URL: ""
+# A new push to a PR cancels that PR's in-flight run. Runs on main all get a
+# unique group (run_id), so every commit there still builds and publishes.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write # needed to publish/update the "latest" release below
-  checks: write    # needed by mikepenz/action-junit-report to create check runs
-  pull-requests: write # needed by mikepenz/action-junit-report to annotate PRs
+  contents: read
+
+env:
+  # Oldest MC version smoke-tested (Paper and Folia). Bump when dropping
+  # support for older versions.
+  MIN_MC_VERSION: "1.21.9"
+  # Set to a fixed URL to pin the Plan build the "with Plan" boots use;
+  # empty means Plan's latest GitHub release.
+  PLAN_JAR_URL: ""
+  UA: anarchy-phantoms-ci/1.0 (https://github.com/${{ github.repository }})
 
 jobs:
-  # ---------------------------------------------------------------------
-  # 0. Fast behavioral unit tests (MockBukkit + JUnit 5). Runs BEFORE the
-  #    compile-and-boot pipeline below and gates it: `build` now depends on
-  #    this job passing first. This is deliberately the fastest job in the
-  #    whole workflow (no server download, no world boot, no Fill API
-  #    calls) so a broken phantom-behavior rule (spawn veto, provocation,
-  #    silence) fails in ~1 minute instead of only being caught - or, as
-  #    was previously the case, NOT caught at all - by the boot-only smoke
-  #    tests further down, which only ever proved the jar loads without
-  #    crashing.
-  #
-  #    Runs on every push to main AND every PR into main (see `on:` above),
-  #    unlike the boot-matrix which only runs on push/dispatch - so a PR
-  #    gets fast feedback on behavior correctness without needing to spin
-  #    up the full Paper/Folia matrix.
-  # ---------------------------------------------------------------------
-  unit-test:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write        # action-junit-report's check run
+      pull-requests: write # ...and its PR annotations
+    outputs:
+      short_sha: ${{ steps.jar.outputs.short_sha }}
+      jar_name: ${{ steps.jar.outputs.name }}
+      jar_sha256: ${{ steps.jar.outputs.sha256 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          # scripts/export-git-history.sh embeds the last 25 commits for
+          # "/ap git history"; a shallow clone would truncate it to one.
+          fetch-depth: 30
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
 
-      # Runs src/test/java (MockBukkit-based behavioral tests) without
-      # packaging the jar or running the git-info/git-history generator
-      # plugins - `test` is an earlier lifecycle phase than `package`, and
-      # none of the assertions here depend on the final jar's contents.
-      - name: Run unit tests
-        run: mvn -B test
+      - name: Test and package
+        run: mvn -B package
 
-      # Surefire's XML reports, published as a real GitHub Checks summary
-      # so pass/fail per-test is visible in the PR UI, not just buried in
-      # raw log output.
       - name: Publish test results
+        if: ${{ !cancelled() }}
         uses: mikepenz/action-junit-report@v6
-        if: always()
         with:
           report_paths: 'target/surefire-reports/TEST-*.xml'
           require_tests: true
           fail_on_failure: true
 
       - name: Upload surefire reports
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: surefire-reports
           path: target/surefire-reports/
-          if-no-files-found: warn
+          if-no-files-found: ignore
 
-  # ---------------------------------------------------------------------
-  # 1. Compile once. No server-type/version axis here at all: the plugin
-  #    is compiled against paper-api only (see pom.xml) and relies on
-  #    Paper/Folia API compatibility + `folia-supported: true` in
-  #    plugin.yml — the SAME jar is smoke-tested against both server
-  #    types below, rather than doing a second Maven build against
-  #    dev.folia:folia-api. If that ever stops being true (e.g. the
-  #    plugin needs a Folia-only API call), this job is where a second
-  #    build variant would need to be added.
-  # ---------------------------------------------------------------------
-  build:
-    needs: [unit-test]
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    outputs:
-      short_sha: ${{ steps.sha.outputs.short }}
-      jar_name: ${{ steps.jar.outputs.name }}
-      jar_sha256: ${{ steps.digest.outputs.sha256 }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          # Default fetch-depth: 1 (shallow) would leave git-commit-id-maven-plugin
-          # fine (it only needs HEAD) but would silently truncate
-          # scripts/export-git-history.sh's `git log -25` down to a single
-          # commit, breaking "/ap git history" paging. 30 gives the 25-commit
-          # export a small margin; bump this if MAX history entries increases.
-          fetch-depth: 30
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-
-      - name: Compute short SHA
-        id: sha
-        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Build with Maven
-        run: mvn -B clean package
-
-      - name: Rename jar
+      # The digest is taken before any smoke test touches the jar, so it
+      # describes exactly the bytes that get tested and published.
+      # PluginUpdater downloads the .sha256 alongside the jar and refuses to
+      # stage anything whose recomputed digest doesn't match.
+      - name: Name jar and compute digest
         id: jar
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
+          short="$(git rev-parse --short=7 HEAD)"
           src="$(find target -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | head -n1)"
-          if [ -z "$src" ]; then
-            echo "No built jar found in target/" >&2
-            exit 1
-          fi
-          name="anarchy-phantoms-git-${{ steps.sha.outputs.short }}.jar"
-          cp "$src" "target/$name"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "path=target/$name" >> "$GITHUB_OUTPUT"
+          [ -n "$src" ] || { echo "::error::No built jar in target/"; exit 1; }
+          name="anarchy-phantoms-git-$short.jar"
+          mkdir dist
+          cp "$src" "dist/$name"
+          sum="$(sha256sum "dist/$name" | cut -d' ' -f1)"
+          echo "$sum" > "dist/$name.sha256"
+          {
+            echo "short_sha=$short"
+            echo "name=$name"
+            echo "sha256=$sum"
+          } >> "$GITHUB_OUTPUT"
+          echo "$name: $sum"
 
-      # Digest is computed here, immediately after the jar exists and BEFORE
-      # any smoke-test leg touches it, so the hash always describes exactly
-      # the bytes that get smoke-tested and (if every leg passes) published.
-      # The plugin's own updater (PluginUpdater#downloadVerifyAndStage)
-      # downloads this .sha256 file alongside the jar and refuses to stage
-      # anything whose recomputed digest doesn't match - this is the actual
-      # integrity check; "only CI-passed commits have a release to find"
-      # alone is not one, since it says nothing about whether the downloaded
-      # bytes are intact or genuine.
-      - name: Compute jar digest
-        id: digest
-        run: |
-          set -euo pipefail
-          sum="$(sha256sum "${{ steps.jar.outputs.path }}" | awk '{print $1}')"
-          echo "$sum" > "${{ steps.jar.outputs.path }}.sha256"
-          echo "path=${{ steps.jar.outputs.path }}.sha256" >> "$GITHUB_OUTPUT"
-          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
-          echo "Digest: $sum"
-
-      # Uploaded once here; every smoke-test matrix leg downloads this same
-      # artifact rather than each rebuilding it themselves. The digest file
-      # travels with it so smoke-test legs could (if ever needed) verify
-      # they're booting the exact bytes `build` produced.
-      - name: Upload jar artifact
+      - name: Upload jar
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: jar-${{ steps.sha.outputs.short }}
-          path: |
-            ${{ steps.jar.outputs.path }}
-            ${{ steps.digest.outputs.path }}
+          name: jar
+          path: dist/
           if-no-files-found: error
 
-  # ---------------------------------------------------------------------
-  # 2. Discover the version matrix at runtime. Queries Fill for both Paper
-  #    AND Folia, keeps only versions >= MIN_MC_VERSION that currently
-  #    have a STABLE build (plus the pinned 1.21.9 leg, which is ALPHA-only
-  #    - see generate-matrix.sh), and emits
-  #    {"include":[{server_type,mc_version,channel,plan}, ...]} for the
-  #    smoke-test job below to consume. This is intentionally its own job
-  #    (not a step inside `build`) so a Fill API hiccup shows up as its own
-  #    clearly-named red X instead of being buried inside the compile
-  #    job's logs.
-  #
-  #    The `plan` field ("none"/"plan") is what actually produces the four
-  #    separate testing matrices this workflow is built around - every
-  #    discovered (server_type, mc_version, channel) triple is emitted
-  #    twice, once per `plan` value, so the resulting `include` list is the
-  #    union of:
-  #      1. paper (no plugins)
-  #      2. folia (no plugins)
-  #      3. paper (Plan Player Analytics)
-  #      4. folia (Plan Player Analytics)
-  #    See generate-matrix.sh for how each is built and smoke-test.sh for
-  #    what a "plan" leg does differently (drops Plan.jar in + pre-accepts
-  #    its GeoLite2 EULA + verifies PlanHook actually registered with it).
-  # ---------------------------------------------------------------------
   generate-matrix:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      plan_jar_url: ${{ steps.plan.outputs.url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/workflows/scripts
 
-      - name: Discover supported Paper + Folia versions
+      - name: Discover Paper + Folia versions
         id: matrix
         env:
           MIN_VERSION: ${{ env.MIN_MC_VERSION }}
-          UA: anarchy-phantoms-ci/1.0 (https://github.com/${{ github.repository }})
         run: |
           set -euo pipefail
-          MATRIX_JSON="$(bash .github/workflows/scripts/generate-matrix.sh)"
-          echo "Generated matrix:"
-          echo "$MATRIX_JSON" | jq .
-          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          matrix="$(bash .github/workflows/scripts/generate-matrix.sh)"
+          jq . <<<"$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-  # ---------------------------------------------------------------------
-  # 3. Fan out: one job per (server_type, mc_version, channel, plan) entry
-  #    from the discovered matrix - i.e. one job per leg of all four
-  #    testing matrices (paper/no-plugins, folia/no-plugins,
-  #    paper/Plan, folia/Plan) at once. Each leg downloads the SAME jar
-  #    built once in `build` above (never rebuilds it) and boots it
-  #    against that leg's server type/version, resolving a build on that
-  #    leg's specific channel (STABLE for everything discovered
-  #    dynamically; ALPHA for the pinned 1.21.9 leg - see
-  #    generate-matrix.sh). When matrix.plan is "plan", smoke-test.sh also
-  #    downloads Plan Player Analytics (PLAN_JAR_URL above), pre-accepts
-  #    its GeoLite2 EULA so it can actually finish enabling, and asserts
-  #    AnarchyPhantoms' PlanHook registered with it - not just that both
-  #    plugins loaded.
-  # ---------------------------------------------------------------------
+      # Resolved once here so every leg tests the same Plan build and the
+      # GitHub API is called once per run, not once per leg.
+      - name: Resolve Plan download URL
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="${PLAN_JAR_URL:-$(bash .github/workflows/scripts/resolve-plan-jar-url.sh)}"
+          echo "Plan: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
   smoke-test:
+    name: smoke (${{ matrix.server_type }} ${{ matrix.mc_version }})
     needs: [build, generate-matrix]
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/workflows/scripts
 
-      # Paper/Folia 26.x require Java 25+ to boot at all; the runner's
-      # default JDK is older (class file version 61 = Java 17) and can't
-      # even load jars compiled with newer JDKs (class file version 65 =
-      # Java 21), which is what 1.21.x server jars are built with. Without
-      # this step every leg dies before the plugin gets a chance to load -
-      # a newer JDK than any target server strictly needs is harmless
-      # since the JVM runs older-targeted bytecode fine.
-      - name: Set up JDK 25
-        uses: actions/setup-java@v5
+      # Paper/Folia 26.x need Java 25; it runs the 1.21.x servers fine too.
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
 
-      - name: Download jar artifact
-        uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7
         with:
-          name: jar-${{ needs.build.outputs.short_sha }}
+          name: jar
           path: dist
 
-      - name: Smoke test on ${{ matrix.server_type }} ${{ matrix.mc_version }} (${{ matrix.channel }}, plan=${{ matrix.plan }})
-        id: smoke
+      - name: Boot ${{ matrix.server_type }} ${{ matrix.mc_version }} (${{ matrix.channel }}) without and with Plan
         env:
           SERVER_TYPE: ${{ matrix.server_type }}
           TARGET_MC_VERSION: ${{ matrix.mc_version }}
           TARGET_CHANNEL: ${{ matrix.channel }}
-          PLAN_MODE: ${{ matrix.plan }}
-          PLAN_JAR_URL: ${{ env.PLAN_JAR_URL }}
+          PLAN_MODES: none plan
+          PLAN_JAR_URL: ${{ needs.generate-matrix.outputs.plan_jar_url }}
           JAR_PATH: dist/${{ needs.build.outputs.jar_name }}
-          # Authenticates the GitHub API lookup of Plan's latest release.
-          # Unauthenticated calls share a 60/hour limit per runner IP, and
-          # every plan=plan leg makes one, which made those legs flaky.
-          GH_TOKEN: ${{ github.token }}
         run: bash .github/workflows/scripts/smoke-test.sh
 
-      - name: Upload server log
-        if: always()
+      - name: Upload server logs
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: smoke-log-${{ matrix.server_type }}-${{ matrix.mc_version }}-${{ matrix.plan }}-${{ needs.build.outputs.short_sha }}
-          path: |
-            ${{ runner.temp }}/smoketest/logs/latest.log
-            ${{ runner.temp }}/smoketest/console.log
+          name: smoke-log-${{ matrix.server_type }}-${{ matrix.mc_version }}
+          path: ${{ runner.temp }}/smoke-logs/
           if-no-files-found: ignore
 
-  # ---------------------------------------------------------------------
-  # 4. Collect every job's logs from this run into one combined .log, plus
-  #    a .zip bundling that log with every artifact already uploaded above
-  #    (surefire-reports, each smoke-test's server/console log). This is
-  #    for after-the-fact debugging - "why did the build break on commit
-  #    X" - without digging through the Actions UI or hoping the run
-  #    hasn't hit GitHub's log-retention window yet.
-  #
-  #    `if: always()` and no `needs` gate other than existing (not
-  #    succeeding): this must still produce a log bundle when unit-test,
-  #    build, or a smoke-test leg FAILED - that's exactly the case someone
-  #    would come back to reference. It waits on every job so the combined
-  #    log is complete regardless of pass/fail.
-  #
-  #    Uses `gh run view --log` rather than hand-concatenating each job's
-  #    output: that command returns GitHub's own authoritative interleaved
-  #    log for the whole run (every job, every step, in the order they
-  #    actually ran), so nothing here can drift out of sync if a job is
-  #    added/renamed later.
-  # ---------------------------------------------------------------------
-  collect-logs:
-    needs: [unit-test, build, generate-matrix, smoke-test]
-    if: always() && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    outputs:
-      log_path: ${{ steps.bundle.outputs.log_path }}
-      zip_path: ${{ steps.bundle.outputs.zip_path }}
-    steps:
-      - name: Download all job artifacts
-        uses: actions/download-artifact@v7
-        with:
-          path: artifacts
-        continue-on-error: true # e.g. surefire-reports/smoke-log-* may not all exist if a job never ran
-
-      - name: Fetch combined run log
-        id: fetch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p logbundle
-          # Full interleaved log for every job/step in this run.
-          gh run view "${{ github.run_id }}" --repo "${{ github.repository }}" --log \
-            > "logbundle/build-${{ needs.build.outputs.short_sha || github.sha }}.log" \
-            || echo "(gh run view --log failed to return full output - see whatever was captured above)" \
-              >> "logbundle/build-${{ needs.build.outputs.short_sha || github.sha }}.log"
-
-      - name: Bundle log + artifacts into a zip
-        id: bundle
-        run: |
-          set -euo pipefail
-          sha="${{ needs.build.outputs.short_sha || github.sha }}"
-          log_name="build-${sha}.log"
-          zip_name="ci-logs-${sha}.zip"
-
-          mv "logbundle/${log_name}" .
-          mkdir -p ci-logs
-          cp "${log_name}" ci-logs/
-          # Pull in surefire-reports/ and every smoke-log-*/ dir if present.
-          if [ -d artifacts ]; then
-            cp -r artifacts/* ci-logs/ 2>/dev/null || true
-          fi
-
-          zip -r "${zip_name}" ci-logs >/dev/null
-
-          echo "log_path=${log_name}" >> "$GITHUB_OUTPUT"
-          echo "zip_path=${zip_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload combined log
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-log-${{ needs.build.outputs.short_sha || github.sha }}
-          path: ${{ steps.bundle.outputs.log_path }}
-          if-no-files-found: warn
-
-      - name: Upload CI logs zip
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-logs-${{ needs.build.outputs.short_sha || github.sha }}
-          path: ${{ steps.bundle.outputs.zip_path }}
-          if-no-files-found: warn
-
-  # ---------------------------------------------------------------------
-  # 5. Publish only after every smoke-test leg (Paper AND Folia, every
-  #    discovered version) has passed. Re-downloads the same jar built in
-  #    step 1 rather than rebuilding — publishing must ship literally the
-  #    bytes that were tested, not a fresh compile of possibly-changed
-  #    source (irrelevant here since it's the same commit, but keeps the
-  #    "test what you ship" invariant explicit).
-  #
-  #    Also depends on collect-logs so the combined .log and .zip exist
-  #    before this runs, but does NOT require collect-logs to have
-  #    succeeded (see the `if:` below) - a hiccup in log bundling should
-  #    never block shipping a jar that passed every smoke test.
-  # ---------------------------------------------------------------------
   publish:
-    needs: [build, smoke-test, collect-logs]
-    if: |
-      github.event_name != 'pull_request' &&
-      needs.build.result == 'success' &&
-      needs.smoke-test.result == 'success'
+    needs: [build, smoke-test]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Serializes publishes so two close pushes can't interleave their
+    # updates to the "latest" tag/release.
+    concurrency:
+      group: publish-latest
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHORT: ${{ needs.build.outputs.short_sha }}
+      JAR: dist/${{ needs.build.outputs.jar_name }}
+      SHA256: ${{ needs.build.outputs.jar_sha256 }}
     steps:
-      - name: Download jar artifact
-        uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7
         with:
-          name: jar-${{ needs.build.outputs.short_sha }}
+          name: jar
           path: dist
 
-      - name: Download combined log
-        uses: actions/download-artifact@v7
-        continue-on-error: true # don't fail publish if log collection had issues
+      - uses: actions/download-artifact@v7
         with:
-          name: build-log-${{ needs.build.outputs.short_sha }}
-          path: dist
+          pattern: smoke-log-*
+          path: ci-logs
 
-      - name: Download CI logs zip
-        uses: actions/download-artifact@v7
-        continue-on-error: true
-        with:
-          name: ci-logs-${{ needs.build.outputs.short_sha }}
-          path: dist
-
-      - name: Prepare latest-named copy
-        id: latest
+      - name: Bundle smoke-test logs
         run: |
           set -euo pipefail
-          cp "dist/${{ needs.build.outputs.jar_name }}" "dist/anarchy-phantoms-latest.jar"
-          cp "dist/${{ needs.build.outputs.jar_name }}.sha256" "dist/anarchy-phantoms-latest.jar.sha256"
-          echo "path=dist/anarchy-phantoms-latest.jar" >> "$GITHUB_OUTPUT"
-          echo "digest_path=dist/anarchy-phantoms-latest.jar.sha256" >> "$GITHUB_OUTPUT"
+          mkdir -p ci-logs
+          zip -qr "dist/ci-logs-$SHORT.zip" ci-logs
 
-          # Logs/zip are best-effort (collect-logs can fail without blocking
-          # publish - see above), so only produce "latest"-named copies if
-          # the source files actually made it into dist/.
-          log_src="dist/build-${{ needs.build.outputs.short_sha }}.log"
-          zip_src="dist/ci-logs-${{ needs.build.outputs.short_sha }}.zip"
-          if [ -f "$log_src" ]; then
-            cp "$log_src" "dist/anarchy-phantoms-latest-build.log"
-            echo "log_path=dist/anarchy-phantoms-latest-build.log" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::combined build log missing for this run - 'latest' release will publish without it"
-            echo "log_path=" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f "$zip_src" ]; then
-            cp "$zip_src" "dist/anarchy-phantoms-latest-ci-logs.zip"
-            echo "zip_path=dist/anarchy-phantoms-latest-ci-logs.zip" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::ci logs zip missing for this run - 'latest' release will publish without it"
-            echo "zip_path=" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Both the jar and its .sha256 digest are attached to every release.
-      # PluginUpdater requires the digest asset to be present and to verify
-      # before it will stage anything - a release with a jar but no matching
-      # digest is treated as untrustworthy, same as a checksum mismatch.
-      #
-      # The combined build-<sha>.log and ci-logs-<sha>.zip are attached too
-      # (best-effort - see the collect-logs job's continue-on-error above)
-      # so a broken build can be diagnosed later straight from the release,
-      # without needing the Actions run to still be within its retention
-      # window.
-      - name: Publish per-commit release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: git-${{ needs.build.outputs.short_sha }}
-          name: Build ${{ needs.build.outputs.short_sha }}
-          body: |
-            Automated build from commit ${{ github.sha }}.
-            This is a permanent, immutable release for this specific commit.
-            Smoke-tested against 4 matrices, all supported versions >= ${{ env.MIN_MC_VERSION }}
-            (Paper 1.21.9 included via its pinned ALPHA build - Paper never shipped a STABLE
-            build for that version):
-              1. Paper, no plugins
-              2. Folia, no plugins
-              3. Paper, with Plan Player Analytics
-              4. Folia, with Plan Player Analytics
-            SHA-256: `${{ needs.build.outputs.jar_sha256 }}`
-
-            Full CI logs for this run: `build-${{ needs.build.outputs.short_sha }}.log`
-            (combined) and `ci-logs-${{ needs.build.outputs.short_sha }}.zip`
-            (log + per-leg smoke-test/surefire reports).
-          prerelease: true
-          make_latest: false
-          # build-*.log / ci-logs-*.zip use a glob (rather than the exact
-          # expected name) because they're best-effort: if collect-logs
-          # failed, these files simply won't be in dist/, and a glob with
-          # zero matches is silently skipped by this action instead of
-          # failing the whole release step the way a missing exact
-          # filename would.
-          files: |
-            dist/${{ needs.build.outputs.jar_name }}
-            dist/${{ needs.build.outputs.jar_name }}.sha256
-            dist/build-${{ needs.build.outputs.short_sha }}.log
-            dist/ci-logs-${{ needs.build.outputs.short_sha }}.zip
-          fail_on_unmatched_files: false
-
-      # softprops/action-gh-release only uploads/overwrites the files it's
-      # given - it never removes assets already attached to the release.
-      # Because each run's jar is named anarchy-phantoms-git-<sha>.jar (a
-      # different filename every commit), those per-commit jars accumulate
-      # on the "latest" release forever instead of being replaced. Wipe
-      # every existing asset on "latest" first so each run leaves behind
-      # only the two files it actually publishes below.
-      - name: Purge stale assets from "latest" release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # Each release must carry exactly one *.jar and one *.jar.sha256:
+      # PluginUpdater picks its assets by those suffixes and refuses a jar
+      # without a digest.
+      - name: Publish git-${{ needs.build.outputs.short_sha }} release
         run: |
           set -euo pipefail
-          repo="${{ github.repository }}"
-          if gh release view latest --repo "$repo" >/dev/null 2>&1; then
-            assets="$(gh release view latest --repo "$repo" --json assets --jq '.assets[].name')"
-            for asset in $assets; do
-              echo "Deleting stale asset: $asset"
-              gh release delete-asset latest "$asset" --repo "$repo" --yes
+          tag="git-$SHORT"
+          files=("$JAR" "$JAR.sha256" "dist/ci-logs-$SHORT.zip")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Build $SHORT" \
+              --notes "Automated build from commit $GITHUB_SHA.
+          Permanent release for this commit; smoke-tested on every supported Paper and Folia version >= $MIN_MC_VERSION (plus pinned Paper 1.21.9 ALPHA), each with and without Plan Player Analytics.
+          SHA-256: \`$SHA256\`"
+          fi
+
+      - name: Move "latest" to this commit
+        run: |
+          set -euo pipefail
+          # A 404 (no "latest" tag yet) leaves current empty.
+          current="$(gh api "repos/$GH_REPO/git/ref/tags/latest" --jq .object.sha 2>/dev/null)" || current=""
+
+          # Never move "latest" backwards: if a newer commit's run already
+          # published (e.g. this is a re-run of an older commit), leave it.
+          if [ -n "$current" ] && [ "$current" != "$GITHUB_SHA" ]; then
+            status="$(gh api "repos/$GH_REPO/compare/$current...$GITHUB_SHA" --jq .status)"
+            if [ "$status" = "behind" ]; then
+              echo "::notice::'latest' is already at newer commit $current - leaving it."
+              exit 0
+            fi
+          fi
+
+          if [ -z "$current" ]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$GITHUB_SHA" >/dev/null
+          else
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          fi
+
+          mkdir latest
+          cp "$JAR"        latest/anarchy-phantoms-latest.jar
+          cp "$JAR.sha256" latest/anarchy-phantoms-latest.jar.sha256
+          cp "dist/ci-logs-$SHORT.zip" latest/anarchy-phantoms-latest-ci-logs.zip
+
+          notes="**This is the recommended download - grab \`anarchy-phantoms-latest.jar\` below.**
+
+          Automated build from commit $GITHUB_SHA. Overwritten on every push to \`main\`; older builds are the per-commit \`git-<sha>\` releases.
+          SHA-256: \`$SHA256\`"
+
+          if gh release view latest >/dev/null 2>&1; then
+            # Drop any asset this run doesn't re-upload (e.g. names from
+            # older pipeline versions) so only the current set remains.
+            gh release view latest --json assets --jq '.assets[].name' | while read -r asset; do
+              [ -f "latest/$asset" ] || gh release delete-asset latest "$asset" --yes
             done
+            gh release upload latest latest/* --clobber
+            gh release edit latest --title "Latest build ($SHORT)" --notes "$notes" \
+              --prerelease=false --latest
+          else
+            gh release create latest latest/* --verify-tag \
+              --title "Latest build ($SHORT)" --notes "$notes" --latest
           fi
-
-      # This is the release a first-time visitor should land on: marked as
-      # a real (non-pre) release and pinned as GitHub's "Latest" via
-      # make_latest, so it gets the green "Latest" badge and sorts to the
-      # top of /releases instead of getting lost among the per-commit
-      # git-<sha> prereleases below it. Those per-commit releases remain
-      # prerelease:true / make_latest:false on purpose - they're pinning/
-      # rollback targets for /ap rollback, not something a newcomer should
-      # be steered toward.
-      - name: Publish to "latest" release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: latest
-          name: Latest build (${{ needs.build.outputs.short_sha }})
-          body: |
-            **This is the recommended download - grab `anarchy-phantoms-latest.jar` below.**
-
-            Automated build from commit ${{ github.sha }}.
-            This tag/release is overwritten on every push to `main` - only
-            the newest jar is kept here. For older builds, see the
-            per-commit `git-<sha>` releases.
-            SHA-256: `${{ needs.build.outputs.jar_sha256 }}`
-
-            `anarchy-phantoms-latest-build.log` and
-            `anarchy-phantoms-latest-ci-logs.zip` are this run's combined
-            CI log / full log-and-report bundle, for debugging a broken
-            build after the fact. Like the jar, these are overwritten every
-            push - see the per-commit `git-<sha>` release for an older run's
-            logs.
-          prerelease: false
-          make_latest: true
-          # See the per-commit release step above for why the log/zip
-          # entries need fail_on_unmatched_files: false - steps.latest only
-          # sets log_path/zip_path when the source file actually exists.
-          files: |
-            ${{ steps.latest.outputs.path }}
-            ${{ steps.latest.outputs.digest_path }}
-            ${{ steps.latest.outputs.log_path }}
-            ${{ steps.latest.outputs.zip_path }}
-          fail_on_unmatched_files: false
