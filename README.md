@@ -64,6 +64,7 @@ A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (66 tests
 - **Silent-until-provoked sounds** (`PhantomSoundListenerTest`) — silent on spawn, un-silenced on provocation.
 - **Provocation state** (`PhantomProvocationTrackerTest`) — the PDC-backed provoked/provoked-at-tick flag in isolation.
 - **Config edge cases** (`PluginSettingsTest`) — `surface-check-depth` and `spawn-chance` clamping, unknown-material handling, debug runtime-override precedence.
+- **Command tab completion** (`AnarchyPhantomsTabCompleterTest`) — subcommand/argument suggestions and prefix filtering, real baked-in hashes and page numbers, no suggestions for non-admins, never falls back to player names.
 - **Active End spawning** (`PhantomEndSpawnerTest`) — spawns occur/don't occur per `spawn-chance` and `end-spawning.enabled`, the per-player cap is respected, spawning stops once a player leaves The End.
 
 This suite is wired into CI as the `unit-test` job and gates the rest of the pipeline — see [CI pipeline](#ci-pipeline).
@@ -162,6 +163,8 @@ All subcommands work under either `/anarchyphantoms` or its shorter alias `/ap`.
 | `/ap update` | Fetches the latest CI-validated build (the `latest` GitHub release), verifies its SHA-256 checksum, and stages it into `plugins/update/`. Applied on the **next server restart**, not live. | `anarchyphantoms.admin` | op |
 | `/ap rollback <hash>` | Fetches the CI-validated build for a specific commit (the `git-<hash>` GitHub release), verifies its SHA-256 checksum, and stages it the same way. Fails cleanly if that hash never passed CI (no matching release exists) or if the checksum can't be verified. | `anarchyphantoms.admin` | op |
 
+Every subcommand and argument tab-completes for admins: subcommand names, `info`/`history` under `git`, `on`/`off` for `debug` (whichever would change the current state is listed first), valid page numbers for `git history`, and the commit hashes baked into the running build for `git info` and `rollback` (which leaves out the build you're already on). Non-admins get no suggestions.
+
 Both commands do two independent checks before staging anything: **(1)** a release must exist for the requested tag — CI only publishes a `git-<sha>` release after every smoke-test matrix leg passes, so an invalid or never-tested hash simply 404s; **(2)** the downloaded jar's SHA-256 must match the `.sha256` digest CI published in that same release — this is the actual integrity check on the bytes, and is what protects against a corrupted download, a truncated transfer, or a release whose asset was swapped/edited after the fact. A release with a jar but no matching digest asset, or a digest that doesn't match, is rejected the same way as a 404: nothing is staged, and the reason is reported to the admin.
 
 `anarchyphantoms.debug` remains a separate, independent permission (default `op`) that only controls whether a player sees debug lines in chat while debug mode is on — it does not grant access to any `/ap` subcommand.
@@ -242,6 +245,7 @@ If you want to move the target Minecraft version forward:
 ```
 src/main/java/com/anarchyphantoms/phantomcontrol/
 ├── AnarchyPhantomsPlugin.java      # Plugin entrypoint, command handling, listener registration
+├── AnarchyPhantomsTabCompleter.java # Tab completion for /ap subcommands and their arguments
 ├── PluginSettings.java             # Typed, reloadable view over config.yml
 ├── PhantomEndSpawner.java          # Actively spawns phantoms above players in The End (per-player EntityScheduler)
 ├── PhantomSpawnListener.java       # Restricts natural spawns to The End + valid surface blocks; reports spawns for debug

@@ -9,6 +9,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.PluginCommand;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -47,6 +48,11 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
         this.statsTracker = new PhantomStatsTracker(buildInfo);
         this.gitHistory = new GitHistory(this);
         this.pluginUpdater = new PluginUpdater(this);
+
+        PluginCommand rootCommand = getCommand("anarchyphantoms");
+        if (rootCommand != null) {
+            rootCommand.setTabCompleter(new AnarchyPhantomsTabCompleter(this));
+        }
 
         PhantomSpawnListener spawnListener = new PhantomSpawnListener(this);
         PhantomBehaviorListener behaviorListener = new PhantomBehaviorListener(this, provocationTracker);
@@ -272,6 +278,11 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
 
     private static final int HISTORY_PAGE_SIZE = 8;
 
+    /** Pages "/ap git history" splits {@code entryCount} commits into (at least 1). */
+    static int historyPageCount(int entryCount) {
+        return Math.max(1, (entryCount + HISTORY_PAGE_SIZE - 1) / HISTORY_PAGE_SIZE);
+    }
+
     /** "/ap git history [page]" - paginated list of baked-in commits, newest first. */
     private void sendGitHistory(CommandSender sender, int page) {
         List<GitHistory.CommitEntry> entries = gitHistory.getEntries();
@@ -281,7 +292,7 @@ public class AnarchyPhantomsPlugin extends JavaPlugin {
             return;
         }
 
-        int totalPages = Math.max(1, (entries.size() + HISTORY_PAGE_SIZE - 1) / HISTORY_PAGE_SIZE);
+        int totalPages = historyPageCount(entries.size());
         if (page < 1 || page > totalPages) {
             sender.sendMessage("[AnarchyPhantoms] Invalid page " + page + " (valid range: 1-" + totalPages + ").");
             return;
