@@ -26,7 +26,8 @@ public final class PhantomProvocationTracker {
     }
 
     /**
-     * Marks the phantom as provoked (hostile + vocal) as of the given world tick.
+     * Marks the phantom as provoked (hostile + vocal) as of the given world
+     * tick ({@code World#getGameTime()}, which only ever counts up).
      *
      * @return true if this call transitioned the phantom from not-provoked to
      *         provoked (i.e. this is a genuinely new provocation, not a
@@ -76,7 +77,9 @@ public final class PhantomProvocationTracker {
      * window) provoked no more than durationTicks ago. Unlike
      * {@link #isProvoked}, a flag left behind after the window lapsed
      * (e.g. the phantom was unloaded before its expiry task ran) does not
-     * count.
+     * count, and neither does one stamped in the future: game time never runs
+     * backwards, so that can only be a phantom saved by an older build that
+     * stamped the day/night clock instead.
      *
      * @param durationTicks the provocation window; negative means permanent
      */
@@ -91,7 +94,8 @@ public final class PhantomProvocationTracker {
         if (provokedAt < 0) {
             return false;
         }
-        return (nowTick - provokedAt) <= durationTicks;
+        long elapsed = nowTick - provokedAt;
+        return elapsed >= 0 && elapsed <= durationTicks;
     }
 
     public boolean isProvoked(Phantom phantom) {

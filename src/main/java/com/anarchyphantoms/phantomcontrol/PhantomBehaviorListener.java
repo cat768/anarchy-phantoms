@@ -136,7 +136,9 @@ public final class PhantomBehaviorListener implements Listener {
         // Window-aware rather than the raw PDC flag: a flag left behind by
         // a lapsed provocation must count as a fresh one.
         boolean newlyProvoked = !isCurrentlyProvoked(phantom);
-        tracker.markProvoked(phantom, phantom.getWorld().getFullTime());
+        // getGameTime(), not getFullTime(): the latter is the day/night clock,
+        // which /time set moves and which stops with the daylight cycle.
+        tracker.markProvoked(phantom, phantom.getWorld().getGameTime());
         tracker.setLastAttacker(phantom, attacker.getUniqueId());
 
         // Point it at whoever just hit it, immediately. A plugin-set target
@@ -201,7 +203,7 @@ public final class PhantomBehaviorListener implements Listener {
      * yet elapsed.
      */
     private boolean isCurrentlyProvoked(Phantom phantom) {
-        return tracker.isCurrentlyProvoked(phantom, phantom.getWorld().getFullTime(),
+        return tracker.isCurrentlyProvoked(phantom, phantom.getWorld().getGameTime(),
                 plugin.getSettings().getProvokedDurationTicks());
     }
 }
