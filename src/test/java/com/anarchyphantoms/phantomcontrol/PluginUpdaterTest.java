@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -57,6 +58,32 @@ class PluginUpdaterTest {
 
         assertNull(release.assetUrl);
         assertNull(release.digestAssetUrl);
+    }
+
+    @Test
+    void rollbackFindsTheReleaseFromAnyLengthOrCaseOfHash() {
+        assertEquals("git-c4fe77e", PluginUpdater.rollbackTag("c4fe77e"));
+        assertEquals("git-c4fe77e", PluginUpdater.rollbackTag("c4fe77e5f8"));
+        assertEquals("git-c4fe77e", PluginUpdater.rollbackTag("C4FE77E5F89435263D0C9A742F81B2A9702AAE35"));
+    }
+
+    @Test
+    void aLongerHashMustMatchTheCommitTheReleaseWasBuiltFrom() {
+        PluginUpdater.ReleaseInfo release = PluginUpdater.ReleaseInfo.parse(
+                "{\"tag_name\": \"git-c4fe77e\", \"target_commitish\": \"c4fe77e5f89435263d0c9a742f81b2a9702aae35\"}");
+
+        assertTrue(release.canBeCommit("c4fe77e"));
+        assertTrue(release.canBeCommit("C4FE77E5F89435263D0C9A742F81B2A9702AAE35"));
+        assertFalse(release.canBeCommit("c4fe77e000"), "same first 7 characters, different commit");
+    }
+
+    @Test
+    void olderReleasesThatOnlyNameABranchAreStillAccepted() {
+        PluginUpdater.ReleaseInfo release = PluginUpdater.ReleaseInfo.parse(
+                "{\"tag_name\": \"git-e0b0dd3\", \"target_commitish\": \"main\"}");
+
+        assertTrue(release.canBeCommit("e0b0dd3"));
+        assertTrue(release.canBeCommit("e0b0dd3aaaa"));
     }
 
     @Test

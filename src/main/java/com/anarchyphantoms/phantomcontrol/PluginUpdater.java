@@ -87,6 +87,8 @@ final class PluginUpdater {
     // already accepts for "/ap git info <hash>", kept consistent here.
     private static final Pattern HASH_PATTERN = Pattern.compile("^[0-9a-fA-F]{7,40}$");
 
+    private static final Pattern FULL_HASH_PATTERN = Pattern.compile("^[0-9a-fA-F]{40}$");
+
     // A SHA-256 digest is exactly 64 hex characters - anything else in the
     // .sha256 asset is treated as malformed/untrustworthy, not "close enough".
     private static final Pattern SHA256_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
@@ -105,7 +107,7 @@ final class PluginUpdater {
     /** "/ap update" - stages the latest CI-published build. */
     void update(CommandSender sender) {
         sender.sendMessage("[AnarchyPhantoms] Checking for the latest build...");
-        fetchAndStage(sender, "latest", "latest");
+        fetchAndStage(sender, "latest", null, "latest");
     }
 
     /** "/ap rollback <hash>" - stages a specific, previously-validated build. */
@@ -116,19 +118,25 @@ final class PluginUpdater {
             return;
         }
         sender.sendMessage("[AnarchyPhantoms] Looking up validated build for commit " + hashQuery + "...");
-        fetchAndStage(sender, "git-" + hashQuery, hashQuery);
+        fetchAndStage(sender, rollbackTag(hashQuery), hashQuery, hashQuery);
+    }
+
+    /** CI tags each build "git-" plus exactly 7 lowercase hex characters, however much of the hash was typed. */
+    static String rollbackTag(String hashQuery) {
+        return "git-" + BuildInfo.toShortHash(hashQuery);
     }
 
     /**
      * Shared fetch/stage pipeline for both commands. {@code tag} is the exact
-     * GitHub release tag to query ("latest" or "git-<hash>"); {@code label} is
+     * GitHub release tag to query ("latest" or "git-<hash>"); {@code commit}
+     * is the hash the release must be for, or null for any; {@code label} is
      * what gets shown to the admin in messages.
      */
-    private void fetchAndStage(CommandSender sender, String tag, String label) {
+    private void fetchAndStage(CommandSender sender, String tag, String commit, String label) {
         CompletableFuture
                 .supplyAsync(() -> fetchRelease(tag))
                 .thenAccept(release -> Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (release == null) {
+                    if (release == null || (commit != null && !release.canBeCommit(commit))) {
                         sender.sendMessage("[AnarchyPhantoms] No validated build found for '" + label
                                 + "'. Either the hash is wrong, or it never passed CI - only commits "
                                 + "that passed every smoke-test leg on GitHub Actions get published.");
@@ -436,12 +444,15 @@ final class PluginUpdater {
     static final class ReleaseInfo {
         final String tagName;
         final String body;
+        /** What the release was cut from: a full commit hash, or a branch name on older releases. */
+        final String target;
         final String assetUrl;
         final String digestAssetUrl;
 
-        private ReleaseInfo(String tagName, String body, String assetUrl, String digestAssetUrl) {
+        private ReleaseInfo(String tagName, String body, String target, String assetUrl, String digestAssetUrl) {
             this.tagName = tagName;
             this.body = body;
+            this.target = target;
             this.assetUrl = assetUrl;
             this.digestAssetUrl = digestAssetUrl;
         }
@@ -465,8 +476,20 @@ final class PluginUpdater {
             return new ReleaseInfo(
                     string(release, "tag_name"),
                     string(release, "body"),
+                    string(release, "target_commitish"),
                     assetUrlByNameSuffix(release, ".jar"),
                     assetUrlByNameSuffix(release, ".jar.sha256"));
+        }
+
+        /**
+         * False if this release says it was built from a different commit than
+         * {@code hashQuery}. The tag only holds 7 characters, so this is what
+         * stops a longer hash from matching another build that shares them.
+         * Releases that only name a branch can't be checked further.
+         */
+        boolean canBeCommit(String hashQuery) {
+            return target == null || !FULL_HASH_PATTERN.matcher(target).matches()
+                    || target.regionMatches(true, 0, hashQuery, 0, hashQuery.length());
         }
 
         private static String assetUrlByNameSuffix(JsonObject release, String suffix) {
