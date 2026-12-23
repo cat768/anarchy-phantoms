@@ -1,5 +1,8 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -17,7 +20,6 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.concurrent.CompletableFuture;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
@@ -430,8 +432,8 @@ final class PluginUpdater {
         return msg != null ? msg : cause.getClass().getSimpleName();
     }
 
-    /** Minimal hand-parsed subset of the GitHub release JSON response. */
-    private static final class ReleaseInfo {
+    /** The few fields we need from GitHub's release JSON. Package-private for tests. */
+    static final class ReleaseInfo {
         final String tagName;
         final String body;
         final String assetUrl;
@@ -445,81 +447,46 @@ final class PluginUpdater {
         }
 
         /**
-         * No JSON library is on the classpath (see pom.xml) and pulling one in
-         * solely for a handful of string fields isn't worth the added shaded
-         * dependency, so this extracts "tag_name", "body", and the two assets
-         * we care about with targeted regexes instead of a full parse.
-         * GitHub's response shape for this endpoint is stable and documented;
-         * if a field is missing the corresponding getter just comes back null/blank
-         * rather than throwing, consistent with BuildInfo's fail-soft style.
+         * Parsed with Gson, which paper-api exposes and the server provides at
+         * runtime, so nothing is bundled. (This used to be done with regexes,
+         * which never found an asset: each one has a nested "uploader" object
+         * between its "name" and its "browser_download_url".)
          *
-         * <p>Assets are matched by NAME, not by taking "the first asset" - CI
-         * (build.yml) always uploads exactly a {@code *.jar} and a matching
-         * {@code *.jar.sha256} per release, but asset order in the API
-         * response isn't a contract worth relying on, and matching by name
-         * means a release with extra/renamed assets fails closed (both URLs
-         * come back null -> "no jar asset" / digest-missing message) instead
-         * of silently grabbing the wrong file.
+         * <p>A missing or null field comes back as null. Assets are matched by
+         * NAME, not position: CI (build.yml) uploads exactly one {@code *.jar}
+         * and its {@code *.jar.sha256} per release, next to other files, and
+         * the order GitHub lists them in isn't a contract. A release without
+         * them fails closed in {@link #stageAsync}.
+         *
+         * @throws RuntimeException if the response isn't a JSON object of the expected shape
          */
         static ReleaseInfo parse(String json) {
-            String tagName = extractString(json, "tag_name");
-            String body = extractString(json, "body");
-            String assetUrl = extractAssetUrlByNameSuffix(json, ".jar");
-            String digestAssetUrl = extractAssetUrlByNameSuffix(json, ".jar.sha256");
-            return new ReleaseInfo(tagName, body, assetUrl, digestAssetUrl);
+            JsonObject release = JsonParser.parseString(json).getAsJsonObject();
+            return new ReleaseInfo(
+                    string(release, "tag_name"),
+                    string(release, "body"),
+                    assetUrlByNameSuffix(release, ".jar"),
+                    assetUrlByNameSuffix(release, ".jar.sha256"));
         }
 
-        private static String extractString(String json, String field) {
-            Pattern p = Pattern.compile("\"" + Pattern.quote(field) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-            Matcher m = p.matcher(json);
-            if (!m.find()) {
+        private static String assetUrlByNameSuffix(JsonObject release, String suffix) {
+            JsonElement assets = release.get("assets");
+            if (assets == null || !assets.isJsonArray()) {
                 return null;
             }
-            return unescape(m.group(1));
-        }
-
-        /**
-         * Scans each {"name": "...", ... "browser_download_url": "..."}
-         * object in the "assets" array for one whose name ends with
-         * {@code suffix}, and returns that asset's download URL. Walks the
-         * raw JSON with a per-asset regex rather than a full parse, same
-         * trade-off as {@link #extractString}.
-         */
-        private static String extractAssetUrlByNameSuffix(String json, String suffix) {
-            Pattern assetPattern = Pattern.compile(
-                    "\\{[^{}]*?\"name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[^{}]*?"
-                    + "\"browser_download_url\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[^{}]*?\\}");
-            Matcher m = assetPattern.matcher(json);
-            while (m.find()) {
-                String name = unescape(m.group(1));
+            for (JsonElement element : assets.getAsJsonArray()) {
+                JsonObject asset = element.getAsJsonObject();
+                String name = string(asset, "name");
                 if (name != null && name.endsWith(suffix)) {
-                    return unescape(m.group(2));
-                }
-            }
-            // Field order within an asset object isn't guaranteed either;
-            // retry with the two fields swapped before giving up.
-            Pattern swapped = Pattern.compile(
-                    "\\{[^{}]*?\"browser_download_url\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[^{}]*?"
-                    + "\"name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[^{}]*?\\}");
-            Matcher m2 = swapped.matcher(json);
-            while (m2.find()) {
-                String name = unescape(m2.group(2));
-                if (name != null && name.endsWith(suffix)) {
-                    return unescape(m2.group(1));
+                    return string(asset, "browser_download_url");
                 }
             }
             return null;
         }
 
-        private static String unescape(String raw) {
-            if (raw == null) {
-                return null;
-            }
-            return raw
-                    .replace("\\r\\n", "\n")
-                    .replace("\\n", "\n")
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\");
+        private static String string(JsonObject object, String field) {
+            JsonElement value = object.get(field);
+            return value == null || value.isJsonNull() ? null : value.getAsString();
         }
     }
 }
