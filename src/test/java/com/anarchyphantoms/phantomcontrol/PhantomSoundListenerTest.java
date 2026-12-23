@@ -1,5 +1,6 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.Phantom;
@@ -54,6 +55,28 @@ class PhantomSoundListenerTest extends PluginTestBase {
         ((PhantomMock) phantom).simulateDamage(2.0, attacker);
 
         assertFalse(phantom.isSilent(), "A provoked phantom must have its screech un-silenced");
+    }
+
+    @Test
+    void phantomUnloadedWhileProvokedGoesSilentAgainOnceItCalmsDown() {
+        // A phantom loaded from disk: saved as "provoked" and "not silent",
+        // with no recheck task. Spawning it while the feature is off is how
+        // to get one without a task here.
+        plugin.getConfig().set("phantoms.silence-screech-until-attacked", false);
+        plugin.getSettings().reload();
+        Phantom phantom = spawnPhantom();
+        plugin.getConfig().set("phantoms.silence-screech-until-attacked", true);
+        plugin.getSettings().reload();
+        plugin.getProvocationTracker().markProvoked(phantom, endWorld.getGameTime());
+        phantom.setSilent(false);
+
+        server.getPluginManager().callEvent(new EntityAddToWorldEvent(phantom, endWorld));
+        server.getScheduler().performTicks(40L);
+        assertFalse(phantom.isSilent(), "still provoked after reloading, so still vocal");
+
+        endWorld.setGameTime(endWorld.getGameTime() + plugin.getSettings().getProvokedDurationTicks() + 1);
+        server.getScheduler().performTicks(40L);
+        assertTrue(phantom.isSilent(), "must be silenced again once the provocation lapses");
     }
 
     @Test

@@ -76,6 +76,12 @@ phantoms:
     # many are already within spawn-check-radius of them.
     max-phantoms-per-player: 4
 
+# Debug output for phantom spawns, spawn checks and aggro changes. Goes to the
+# console, and to the chat of players with the anarchyphantoms.debug permission
+# (default: op). Can also be toggled until the next restart with /ap debug <on|off>.
+debug:
+  enabled: false
+
 # Plan Player Analytics integration. Only does anything if Plan is installed;
 # AnarchyPhantoms works the same without it. When active, phantom activity is
 # stored in Plan's own database (no extra setup) and shown in Plan's web panel

@@ -216,7 +216,7 @@ public final class PhantomAggressionTuner {
             return false; // provocation is meaningless with the feature off: vanilla AI governs
         }
 
-        long now = phantom.getWorld().getFullTime();
+        long now = phantom.getWorld().getGameTime();
         if (!tracker.isCurrentlyProvoked(phantom, now, settings.getProvokedDurationTicks())) {
             if (tracker.isProvoked(phantom)) {
                 revertToPassive(phantom);

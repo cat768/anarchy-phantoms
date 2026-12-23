@@ -105,7 +105,7 @@ class PhantomPursuitTest extends PluginTestBase {
         // Before the fix nothing ever cleared that flag, and a hit on a
         // flagged phantom counted as "not a new provocation" and did nothing.
         PhantomMock phantom = spawnPhantom();
-        long longAgo = endWorld.getFullTime() - plugin.getSettings().getProvokedDurationTicks() - 1_000L;
+        long longAgo = endWorld.getGameTime() - plugin.getSettings().getProvokedDurationTicks() - 1_000L;
         plugin.getProvocationTracker().markProvoked(phantom, longAgo);
 
         PlayerMock attacker = playerInTheEnd();
@@ -162,7 +162,7 @@ class PhantomPursuitTest extends PluginTestBase {
         PhantomMock phantom = spawnPhantom();
         PlayerMock attacker = playerInTheEnd();
         PhantomProvocationTracker tracker = plugin.getProvocationTracker();
-        tracker.markProvoked(phantom, endWorld.getFullTime());
+        tracker.markProvoked(phantom, endWorld.getGameTime());
         tracker.setLastAttacker(phantom, attacker.getUniqueId());
 
         server.getPluginManager().callEvent(new EntityAddToWorldEvent(phantom, endWorld));
@@ -176,7 +176,7 @@ class PhantomPursuitTest extends PluginTestBase {
         PhantomMock phantom = spawnPhantom();
         PlayerMock attacker = playerInTheEnd();
         PhantomProvocationTracker tracker = plugin.getProvocationTracker();
-        long longAgo = endWorld.getFullTime() - plugin.getSettings().getProvokedDurationTicks() - 1_000L;
+        long longAgo = endWorld.getGameTime() - plugin.getSettings().getProvokedDurationTicks() - 1_000L;
         tracker.markProvoked(phantom, longAgo);
         tracker.setLastAttacker(phantom, attacker.getUniqueId());
 
@@ -198,12 +198,53 @@ class PhantomPursuitTest extends PluginTestBase {
         phantom.simulateDamage(2.0, attacker);
         assertTrue(attack.getValue() > 6.0, "precondition: boosted while provoked");
 
-        endWorld.setFullTime(endWorld.getFullTime() + plugin.getSettings().getProvokedDurationTicks() + 1);
+        endWorld.setGameTime(endWorld.getGameTime() + plugin.getSettings().getProvokedDurationTicks() + 1);
         server.getScheduler().performTicks(A_FEW_PULSES);
 
         assertFalse(plugin.getProvocationTracker().isProvoked(phantom));
         assertNull(phantom.getTarget(), "A phantom whose provocation lapsed must let go of its target");
         assertEquals(6.0, attack.getValue(), 0.001, "The damage boost must come off when provocation ends");
+    }
+
+    @Test
+    void changingTheTimeOfDayDoesNotEndAProvocation() {
+        PhantomMock phantom = spawnPhantom();
+        PlayerMock attacker = playerInTheEnd();
+        phantom.simulateDamage(2.0, attacker);
+
+        // e.g. /time add, or players sleeping through the night
+        endWorld.setFullTime(endWorld.getFullTime() + plugin.getSettings().getProvokedDurationTicks() + 1);
+        server.getScheduler().performTicks(A_FEW_PULSES);
+
+        assertTrue(plugin.getProvocationTracker().isProvoked(phantom));
+    }
+
+    @Test
+    void provocationStillLapsesWhileTheTimeOfDayStandsStill() {
+        PhantomMock phantom = spawnPhantom();
+        PlayerMock attacker = playerInTheEnd();
+        long frozen = endWorld.getFullTime();
+        phantom.simulateDamage(2.0, attacker);
+
+        // Daylight cycle off: game time runs on, the day/night clock doesn't.
+        endWorld.setGameTime(endWorld.getGameTime() + plugin.getSettings().getProvokedDurationTicks() + 1);
+        endWorld.setFullTime(frozen);
+        server.getScheduler().performTicks(A_FEW_PULSES);
+
+        assertFalse(plugin.getProvocationTracker().isProvoked(phantom));
+    }
+
+    @Test
+    void phantomStampedInTheFutureByAnOlderBuildCalmsDown() {
+        // Older builds stamped the day/night clock, which can be far ahead of game time.
+        PhantomMock phantom = spawnPhantom();
+        PhantomProvocationTracker tracker = plugin.getProvocationTracker();
+        tracker.markProvoked(phantom, endWorld.getGameTime() + 1_000_000L);
+
+        server.getPluginManager().callEvent(new EntityAddToWorldEvent(phantom, endWorld));
+        server.getScheduler().performTicks(A_FEW_PULSES);
+
+        assertFalse(tracker.isProvoked(phantom));
     }
 
     @Test

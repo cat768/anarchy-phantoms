@@ -56,12 +56,12 @@ The built jar will be in `target/anarchy-phantoms-<version>.jar`.
 mvn test
 ```
 
-A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (122 tests across 15 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
+A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (133 tests across 16 classes, `src/test/java/`) fires real Bukkit events through the plugin's actual registered listeners and asserts on the resulting entity/event state, rather than just checking that the plugin boots. It covers:
 
 - **Spawn gating** (`PhantomSpawnListenerTest`) — overworld spawns vetoed, End spawns allowed only above a valid surface, void/no-surface spawns vetoed, spawn eggs/commands left ungoverned, non-phantom entities ignored.
 - **Passive-until-attacked behavior** (`PhantomBehaviorListenerTest`) — unprovoked phantoms can't target players, provoked ones can, non-player damage doesn't provoke, provocation is per-entity.
 - **Pursuit once provoked** (`PhantomPursuitTest`) — a provoked phantom re-targets its attacker after vanilla drops the target post-swoop, every hit re-engages it (including from a different player, or on a phantom left with a stale flag), provocation resumes after a reload and lapses cleanly, the damage boost scales the real base and doesn't stack, and players' knockback is ignored only while provoked.
-- **Silent-until-provoked sounds** (`PhantomSoundListenerTest`) — silent on spawn, un-silenced on provocation.
+- **Silent-until-provoked sounds** (`PhantomSoundListenerTest`) — silent on spawn, un-silenced on provocation, silenced again after calming down (also when unloaded in between).
 - **Provocation state** (`PhantomProvocationTrackerTest`) — the PDC-backed provoked/provoked-at-tick flag in isolation.
 - **Config edge cases** (`PluginSettingsTest`) — `surface-check-depth` and `spawn-chance` clamping, unknown-material handling, debug runtime-override precedence.
 - **Command tab completion** (`AnarchyPhantomsTabCompleterTest`) — subcommand/argument suggestions and prefix filtering, real baked-in hashes and page numbers, no suggestions for non-admins, never falls back to player names.
@@ -70,17 +70,21 @@ A [MockBukkit](https://docs.mockbukkit.org) + JUnit 5 behavioral suite (122 test
 - **Plan panel** (`AnarchyPhantomsDataExtensionTest`) — passes Plan's own registration validation, keeps Plan's previous values while storage isn't ready, and shows the right numbers, names, dates and build hashes.
 - **Plan lifecycle** (`PlanHookTest`) — end to end in a mock server: startup, logging, surviving `/plan reload`, Plan's player removal, writing buffered events on shutdown, and the plugin's own warnings (including the outage that delayed them) reaching the database.
 - **Error logging** (`PluginErrorLogHandlerTest`) — warnings/errors become events and INFO doesn't, exception summaries, class loggers captured once, the on/off switch, the per-minute cap, no recursion, startup buffering, detaching on disable, and `/ap errorlog` saving to `config.yml` (keeping its comments, and adding the key to an older file).
+- **Updater** (`PluginUpdaterTest`) — finds the jar and its digest in a real GitHub release response, and looks up rollback builds from a hash of any length without matching a different commit.
 - **Event pipeline** (`PhantomStatsTrackerTest`, `PhantomEventWriterTest`) — each gameplay event carries the right data, a broken database can never break gameplay, and failed writes are retried without duplicates within a bounded buffer.
 
 The Plan tests use `FakePlanDatabase`, a stand-in for Plan's Query API over real SQLite that reproduces how Plan actually behaves (async single-thread writes, failures that are logged but not reported back, no rollback on callback errors), so the plugin's handling of those cases is exercised.
 
-This suite is wired into CI as the `unit-test` job and gates the rest of the pipeline — see [CI pipeline](#ci-pipeline).
+This suite runs in CI's `build` job and gates the rest of the pipeline — see [CI pipeline](#ci-pipeline).
 
 ## Configuration
 
 Default `config.yml`:
 
 ```yaml
+# Print the phantom splash in the console when the plugin starts.
+startup-banner: true
+
 phantoms:
   # If true, phantoms can never spawn in the overworld (NORMAL environment).
   block-overworld-spawns: true
@@ -148,8 +152,9 @@ phantoms:
     # many are already within spawn-check-radius of them.
     max-phantoms-per-player: 4
 
-# Console/log-only debug logging of spawn eligibility checks (never sent to
-# players in chat). Can also be flipped at runtime — see Commands below.
+# Debug output for phantom spawns, spawn checks and aggro changes. Goes to the
+# console, and to the chat of players with the anarchyphantoms.debug permission.
+# Can also be flipped at runtime — see Commands below.
 debug:
   enabled: false
 
@@ -281,12 +286,13 @@ To keep AnarchyPhantoms out of Plan entirely, set `plan-integration.enabled: fal
 
 ### CI pipeline
 
-CI runs in two stages. A `unit-test` job runs first and gates everything else: it runs the MockBukkit/JUnit behavioral suite (see [Testing](#testing)) via `mvn -B test`, publishes results as a GitHub Checks summary, and must pass before the compile/boot pipeline is even attempted. `unit-test` is also the only job that runs on pull requests — the boot-matrix and publish steps stay push-to-`main`/`workflow_dispatch`-only, so a PR gets fast behavioral feedback (~1 minute) without spinning up real servers or attempting to cut a release from an unmerged head.
+Everything runs from `.github/workflows/build.yml`:
 
-Once `unit-test` passes, `.github/workflows/build.yml` builds the jar once, then dynamically discovers every currently-STABLE Paper **and** Folia version (from PaperMC's Fill API) at or above `MIN_MC_VERSION` (currently `1.21.9`) and boots the same jar against every one of them in parallel. Paper 1.21.9 itself is separately pinned into the matrix even though it never had a STABLE Fill build (it's ALPHA-only, superseded same cycle by 1.21.10), since it's the plugin's actual production target.
+1. **`build`** runs the MockBukkit/JUnit behavioral suite (see [Testing](#testing)) and packages the jar in one `mvn -B package`, and publishes the test results as a GitHub check. On pull requests this is the only job, so a PR gets fast feedback without booting servers or cutting a release.
+2. **`generate-matrix`** (alongside `build`) discovers every currently-STABLE Paper **and** Folia version at or above `MIN_MC_VERSION` (currently `1.21.9`) from PaperMC's Fill API. Paper 1.21.9 itself is pinned into the matrix even though it never had a STABLE Fill build (it's ALPHA-only, superseded same cycle by 1.21.10), since it's the plugin's actual production target.
+3. **`smoke-test`** boots that same jar on every one of those servers in parallel, each once without and once with Plan Player Analytics installed.
+4. **`publish`** only runs if `build` **and every** smoke-test leg passed. It publishes the tested jar as a permanent `git-<sha>` release and moves the rolling `latest` release to it, unless `latest` is already at a newer commit.
 
-- Publishing (to both the rolling `latest` release and a permanent `git-<sha>` release) only happens if `unit-test` **and every** smoke-test matrix leg pass.
-- `.github/workflows/latest-drift-check.yml` is a safety net that fires after each `build.yml` run: it compares commit timestamps between `main` and whatever the `latest` tag currently points to, and re-dispatches `build.yml` if `latest` ever falls behind (e.g. a publish step silently no-op'd). It never republishes directly itself — it just re-triggers the real pipeline.
 - Matrix generation and server boot logic live in `.github/workflows/scripts/generate-matrix.sh` and `.github/workflows/scripts/smoke-test.sh`.
 
 If you want to move the target Minecraft version forward:

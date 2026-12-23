@@ -1,11 +1,17 @@
 package com.anarchyphantoms.phantomcontrol;
 
+import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.entity.Phantom;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntitySpawnEvent;
+
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Suppresses the phantom's ambient "screech" sound (and other vocalizations)
@@ -54,6 +60,13 @@ public final class PhantomSoundListener implements Listener {
     private final AnarchyPhantomsPlugin plugin;
     private final PhantomProvocationTracker tracker;
 
+    /**
+     * Phantoms that have a live recheck task, so each has at most one: the
+     * add-to-world event can fire again for a phantom whose task is still
+     * running (e.g. after it goes through a portal).
+     */
+    private final Set<UUID> rechecking = ConcurrentHashMap.newKeySet();
+
     public PhantomSoundListener(AnarchyPhantomsPlugin plugin, PhantomProvocationTracker tracker) {
         this.plugin = plugin;
         this.tracker = tracker;
@@ -61,9 +74,7 @@ public final class PhantomSoundListener implements Listener {
 
     /**
      * Freshly spawned phantoms start silent, matching the passive-until-attacked
-     * behavior in PhantomBehaviorListener, and get their own recheck task so a
-     * time-limited provocation window expiring (which fires no event) still
-     * gets caught and re-silenced.
+     * behavior in PhantomBehaviorListener.
      */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPhantomSpawn(EntitySpawnEvent event) {
@@ -74,6 +85,26 @@ public final class PhantomSoundListener implements Listener {
             return;
         }
         phantom.setSilent(true);
+    }
+
+    /**
+     * Every phantom entering the world gets a recheck task, so a time-limited
+     * provocation window expiring (which fires no event) still gets caught and
+     * the phantom re-silenced. Fires for fresh spawns and for phantoms loaded
+     * back in with their chunk or after a restart. The latter matter because
+     * scheduled tasks don't survive an unload, while "not silent" is saved
+     * with the entity: without a new task, a phantom unloaded while provoked
+     * would keep screeching after it calmed down.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPhantomAddedToWorld(EntityAddToWorldEvent event) {
+        if (!(event.getEntity() instanceof Phantom phantom)) {
+            return;
+        }
+        if (!plugin.getSettings().isSilenceScreechUntilAttacked()) {
+            return;
+        }
+        syncSilentState(phantom);
         startRecheckTask(phantom);
     }
 
@@ -83,11 +114,14 @@ public final class PhantomSoundListener implements Listener {
      * thread/region that currently owns this exact entity, following it if
      * it changes regions. If the phantom is removed (killed, unloaded and
      * never rejoins, etc.) before a run, the "retired" callback fires
-     * instead and the repeating schedule stops on its own - no manual
-     * cancel/teardown bookkeeping needed here.
+     * instead and the repeating schedule stops on its own.
      */
     private void startRecheckTask(Phantom phantom) {
-        phantom.getScheduler().runAtFixedRate(
+        UUID id = phantom.getUniqueId();
+        if (!rechecking.add(id)) {
+            return; // already running
+        }
+        ScheduledTask started = phantom.getScheduler().runAtFixedRate(
                 plugin,
                 task -> {
                     if (!plugin.getSettings().isSilenceScreechUntilAttacked()) {
@@ -95,10 +129,13 @@ public final class PhantomSoundListener implements Listener {
                     }
                     syncSilentState(phantom);
                 },
-                null, // retired callback: entity is already gone, nothing to clean up
+                () -> rechecking.remove(id), // retired: phantom removed/unloaded
                 RECHECK_INTERVAL_TICKS,
                 RECHECK_INTERVAL_TICKS
         );
+        if (started == null) {
+            rechecking.remove(id); // phantom already retired, nothing scheduled
+        }
     }
 
     /**
